@@ -107,6 +107,11 @@ type Client struct {
 	wantPort int
 	wantErr  error
 
+	// Cancels the current connection attempt (STUN/handshake/TCP fallback)
+	// immediately when Close is called, so closing the app during
+	// "Переподключение…" never waits for handshake timeouts.
+	attemptCancel context.CancelFunc
+
 	mu            sync.RWMutex
 	state         ClientState
 	detail        string
@@ -439,6 +444,16 @@ func (c *Client) Close() error {
 
 func (c *Client) teardown() {
 	c.tearOnce.Do(func() {
+		// Abort an in-flight connection attempt (handshake, TCP fallback) first:
+		// otherwise run() could keep waiting for a handshake/TCP result for the
+		// whole timeout and Close would block the UI thread.
+		c.mu.Lock()
+		cancelAttempt := c.attemptCancel
+		c.attemptCancel = nil
+		c.mu.Unlock()
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
 		// Best-effort graceful goodbye over the still-open UDP session.
 		c.mu.RLock()
 		mux, sess, tcpSess, relay, ka := c.mux, c.sess, c.tcp, c.relay, c.keepAlive
@@ -653,7 +668,15 @@ func (c *Client) run() {
 		hsTimeout = lanInviteHandshakeTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hsTimeout+3*time.Second)
-	defer cancel()
+	c.mu.Lock()
+	c.attemptCancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.attemptCancel = nil
+		c.mu.Unlock()
+		cancel()
+	}()
 	// Unbuffered result channels: when one channel wins, cancel() unblocks the
 	// losing goroutine, which then aborts its just-established session (a TCP
 	// connection is closed, a UDP session gets an authenticated Bye), so the
@@ -703,7 +726,11 @@ func (c *Client) run() {
 
 	var acc *acceptedSession
 	var udpErr, tcpErr error
+	closedEarly := false
 	if tcpCh != nil {
+		// Every wait also watches closeCh and ctx.Done(): Close during an
+		// attempt must return at once even if the other channel (e.g. the TCP
+		// fallback) is still waiting for its grace period or handshake timeout.
 		select {
 		case r := <-udpCh:
 			if r.acc != nil {
@@ -711,12 +738,22 @@ func (c *Client) run() {
 				cancel()
 			} else {
 				udpErr = r.err
+				if c.isClosing() || ctx.Err() != nil {
+					closedEarly = true
+					break
+				}
 				c.log("UDP-пробитие не удалось (%v) — ждём результат TCP-резерва…", r.err)
-				r2 := <-tcpCh
-				if r2.acc != nil {
-					acc = r2.acc
-				} else {
-					tcpErr = r2.err
+				select {
+				case r2 := <-tcpCh:
+					if r2.acc != nil {
+						acc = r2.acc
+					} else {
+						tcpErr = r2.err
+					}
+				case <-c.closeCh:
+					closedEarly = true
+				case <-ctx.Done():
+					tcpErr = ctx.Err()
 				}
 			}
 		case r := <-tcpCh:
@@ -725,20 +762,46 @@ func (c *Client) run() {
 				cancel()
 			} else {
 				tcpErr = r.err
+				if c.isClosing() || ctx.Err() != nil {
+					closedEarly = true
+					break
+				}
 				if r.err != nil {
 					c.log("TCP-резерв не сработал: %v — продолжаем UDP-пробитие", r.err)
 				}
-				r2 := <-udpCh
-				acc = r2.acc
-				udpErr = r2.err
+				select {
+				case r2 := <-udpCh:
+					acc = r2.acc
+					udpErr = r2.err
+				case <-c.closeCh:
+					closedEarly = true
+				case <-ctx.Done():
+					udpErr = ctx.Err()
+				}
 			}
+		case <-c.closeCh:
+			closedEarly = true
+		case <-ctx.Done():
+			udpErr = ctx.Err()
 		}
 	} else {
-		r := <-udpCh
-		acc = r.acc
-		udpErr = r.err
+		select {
+		case r := <-udpCh:
+			acc = r.acc
+			udpErr = r.err
+		case <-c.closeCh:
+			closedEarly = true
+		case <-ctx.Done():
+			udpErr = ctx.Err()
+		}
 	}
 	cancel()
+	if closedEarly {
+		if acc != nil {
+			c.abandonSession(acc)
+		}
+		return
+	}
 
 	// Session traffic keeps NAT mappings open once connected.
 	c.mu.RLock()
