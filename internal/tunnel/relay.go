@@ -25,12 +25,19 @@ const (
 	lanDiscoveryPort = 4445
 	udpFlowIdle      = 60 * time.Second
 	udpFlowSweep     = 10 * time.Second
-	lanDedupeWindow  = 2 * time.Second
+	// lanDedupeWindow suppresses looped-back copies of a relayed announcement
+	// (host side: local re-broadcast is captured by the host's own listener)
+	// while still letting periodic game announcements (Minecraft sends one
+	// every ~1.5 s) through.
+	lanDedupeWindow = time.Second
+	// lanRebroadcastGuard is the client-side equivalent: an announcement the
+	// client has just injected into its local LAN is ignored by its own capture
+	// loop for this long, so it is never forwarded back to the host.
+	lanRebroadcastGuard = 900 * time.Millisecond
 )
 
 var (
 	lanMulticastAddr = &net.UDPAddr{IP: net.IPv4(224, 0, 2, 60), Port: lanDiscoveryPort}
-	lanBroadcastAddr = &net.UDPAddr{IP: net.IPv4bcast, Port: lanDiscoveryPort}
 )
 
 // NormalizePorts returns DefaultPorts followed by extra ports, deduplicated
@@ -262,7 +269,10 @@ type clientRelay struct {
 	flowKeys  map[udpFlowKey]uint32
 	nextFlow  uint32
 	lanSock   *net.UDPConn
-	closed    bool
+	// lanSeen remembers announcements this client has just re-broadcast on its
+	// LAN (from the host); the capture loop ignores them to prevent loops.
+	lanSeen map[string]time.Time
+	closed  bool
 
 	closeCh   chan struct{}
 	closeOnce sync.Once
@@ -275,6 +285,7 @@ func newClientRelay(mux *Mux, ports []int, enableLAN bool) *clientRelay {
 		listeners: make(map[uint16]*relayListener),
 		flows:     make(map[uint32]*clientUDPFlow),
 		flowKeys:  make(map[udpFlowKey]uint32),
+		lanSeen:   make(map[string]time.Time),
 		nextFlow:  1,
 		closeCh:   make(chan struct{}),
 	}
@@ -286,12 +297,47 @@ func newClientRelay(mux *Mux, ports []int, enableLAN bool) *clientRelay {
 	}
 	r.mu.Unlock()
 	if enableLAN {
-		if sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); err == nil {
-			r.lanSock = sock
-		}
+		r.initLANSocket()
 	}
 	go r.cleanupLoop()
 	return r
+}
+
+// initLANSocket joins the Minecraft LAN discovery multicast group so the client
+// can both capture announcements of local games/servers (to send them to the
+// host and other players) and inject remote announcements into its own LAN.
+// If multicast is unavailable it falls back to a plain socket used only for
+// injecting remote announcements.
+func (r *clientRelay) initLANSocket() {
+	r.mu.Lock()
+	if r.closed || r.noLAN || r.lanSock != nil {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	conn, err := listenLANDiscovery()
+	if err != nil {
+		if sock, err2 := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); err2 == nil {
+			r.mu.Lock()
+			if r.closed || r.lanSock != nil {
+				r.mu.Unlock()
+				_ = sock.Close()
+				return
+			}
+			r.lanSock = sock
+			r.mu.Unlock()
+		}
+		return
+	}
+	r.mu.Lock()
+	if r.closed || r.lanSock != nil {
+		r.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	r.lanSock = conn
+	r.mu.Unlock()
+	go r.lanCaptureLoop(conn)
 }
 
 // addPort opens TCP and UDP listeners on the given IP and port and starts
@@ -323,11 +369,6 @@ func (r *clientRelay) addPortLocked(port uint16, ip net.IP) bool {
 	}
 	if l.udp != nil {
 		go r.serveUDP(&l)
-	}
-	if r.lanSock == nil && !r.noLAN {
-		if sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); err == nil {
-			r.lanSock = sock
-		}
 	}
 	return true
 }
@@ -413,11 +454,14 @@ func (r *clientRelay) handleUDPFromHost(flowID uint32, _ uint16, data []byte) {
 	_, _ = fl.listener.udp.WriteToUDP(data, fl.src)
 }
 
-// handleLANAnnounce runs in the mux read loop for frameLAN: it opens a mapping
-// for the announced game port (if any) and re-broadcasts the announcement on
-// the local LAN so games show the remote server in their "Local network" tab.
+// handleLANAnnounce runs in the mux read loop for frameLAN from the host: it
+// opens a mapping for the announced game port (if any) and re-broadcasts the
+// announcement on the local LAN so games show the remote server in their
+// "Local network" tab. Only the multicast group is used: sending the same
+// announcement to 255.255.255.255 as well made Minecraft on Windows list the
+// server twice (a wildcard UDP listener receives both copies).
 func (r *clientRelay) handleLANAnnounce(data []byte) {
-	if r.noLAN || len(data) == 0 {
+	if r.noLAN || len(data) == 0 || len(data) > maxFrameData-7 {
 		return
 	}
 	if port, ok := ParseMinecraftLANPort(data); ok {
@@ -425,15 +469,71 @@ func (r *clientRelay) handleLANAnnounce(data []byte) {
 		// local game may connect via either 127.0.0.1 or the PC's LAN IP.
 		r.addPort(port, net.IPv4zero)
 	}
+	now := time.Now()
 	r.mu.Lock()
 	sock := r.lanSock
 	closed := r.closed
+	if !closed {
+		r.lanSeen[string(data)] = now
+		if len(r.lanSeen) > 64 {
+			for k, t := range r.lanSeen {
+				if now.Sub(t) > lanRebroadcastGuard {
+					delete(r.lanSeen, k)
+				}
+			}
+		}
+	}
 	r.mu.Unlock()
 	if sock == nil || closed {
 		return
 	}
 	_, _ = sock.WriteToUDP(data, lanMulticastAddr)
-	_, _ = sock.WriteToUDP(data, lanBroadcastAddr)
+}
+
+// lanCaptureLoop reads LAN discovery announcements from this PC's local
+// network (e.g. a Minecraft "Open to LAN" server started on the player's PC)
+// and relays them to the host, which forwards them to the other players and to
+// its own LAN. Announcements this client has just injected itself are ignored
+// (lanRebroadcastGuard), so relayed copies never loop back.
+func (r *clientRelay) lanCaptureLoop(conn *net.UDPConn) {
+	buf := make([]byte, 65535)
+	for {
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if n == 0 || n > maxFrameData-7 {
+			continue
+		}
+		data := make([]byte, n)
+		copy(data, buf[:n])
+		r.relayLocalLAN(data)
+	}
+}
+
+// relayLocalLAN forwards one LAN announcement captured on the local network to
+// the host (frameLAN). It returns false when the announcement is suppressed as
+// a recent echo of an announcement relayed from the host.
+func (r *clientRelay) relayLocalLAN(data []byte) bool {
+	if r.noLAN || len(data) == 0 || len(data) > maxFrameData-7 {
+		return false
+	}
+	now := time.Now()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return false
+	}
+	if t, ok := r.lanSeen[string(data)]; ok && now.Sub(t) < lanRebroadcastGuard {
+		r.mu.Unlock()
+		return false
+	}
+	mux := r.mux
+	r.mu.Unlock()
+	if mux == nil {
+		return false
+	}
+	return mux.SendLAN(data) == nil
 }
 
 func (r *clientRelay) cleanupLoop() {

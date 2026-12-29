@@ -16,13 +16,14 @@ import (
 	"runet/internal/tunnel"
 )
 
+// Text colours tuned for the dark theme.
 const (
-	redColor      = uint32(0x002020C0) // RGB(192,32,32)
-	greenColor    = uint32(0x002E8B2E) // RGB(46,139,46)
-	blueColor     = uint32(0x00A86A1E) // RGB(30,106,168)
-	grayColor     = uint32(0x005A5A5A)
-	hintGrayColor = uint32(0x006E6E6E)
-	warnColor     = uint32(0x0000709A) // RGB(154,112,0)
+	redColor      = uint32(0x007171F8) // RGB(248,113,113)
+	greenColor    = uint32(0x0080DE4A) // RGB(74,222,128)
+	blueColor     = uint32(0x00FAA560) // RGB(96,165,250)
+	grayColor     = uint32(0x00AFA39C) // RGB(156,163,175)
+	hintGrayColor = uint32(0x00A1938B) // RGB(139,147,161)
+	warnColor     = uint32(0x0024BFFB) // RGB(251,191,36)
 
 	// autoReconnectTimeout is the handshake timeout of one automatic reconnect
 	// attempt (the host punches saved reply-code addresses every second, so a
@@ -555,6 +556,7 @@ func (a *application) cancelHostStart() {
 	}
 	ch := a.hostResultCh
 	a.hostStarting = false
+	a.hostRestart = false
 	a.hostResultCh = nil
 	go func() {
 		res := <-ch
@@ -607,6 +609,34 @@ func (a *application) doLogout() {
 // ---------------------------------------------------------------------------
 // Host: create / stop network
 // ---------------------------------------------------------------------------
+
+// applyLanModeChange applies a changed "Локальный режим (LAN)" setting
+// immediately, without restarting the application: a running (or still
+// starting) host network is recreated with the new mode, so the host window
+// updates its invite, connection indicator and warnings right away.
+func (a *application) applyLanModeChange() {
+	if a.hostStarting {
+		a.hostRestart = true
+		a.logf("Настройки изменены — сеть будет перезапущена с новым режимом сразу после завершения создания…")
+		return
+	}
+	if a.host == nil {
+		a.updateHeader()
+		a.updateControlStates()
+		return
+	}
+	mode := "STUN/UPnP (интернет)"
+	if a.lanOnly {
+		mode = "Локальный режим (LAN)"
+	}
+	a.logBoth("Настройки изменены — перезапуск сети с новым режимом (%s)…", mode)
+	a.syncHostAdmitted()
+	a.membersSig = ""
+	_ = a.host.Close()
+	a.host = nil
+	a.closeDiag()
+	a.startHost()
+}
 
 func (a *application) startHost() {
 	if a.hostStarting || a.host != nil {
@@ -678,6 +708,25 @@ func (a *application) pollHostStart() {
 	case res := <-a.hostResultCh:
 		a.hostStarting = false
 		a.hostResultCh = nil
+		if a.hostRestart {
+			// Settings changed while the network was starting: drop this
+			// result and recreate the network with the new mode.
+			a.hostRestart = false
+			if res.host != nil {
+				_ = res.host.Close()
+			}
+			if res.diag != nil {
+				_ = res.diag.Close()
+				if a.diag == res.diag {
+					a.diag = nil
+				}
+			}
+			if a.loggedIn && a.screen == scrHost {
+				a.logf("Перезапуск сети с новыми настройками…")
+				a.startHost()
+			}
+			return
+		}
 		if res.err != nil {
 			if res.host != nil {
 				_ = res.host.Close()
@@ -1299,7 +1348,8 @@ func (a *application) onCommand(wParam uintptr) bool {
 	}
 	switch id {
 	case idRemember:
-		// Nothing to do until "Войти" is pressed.
+		// Owner-drawn checkbox: toggle here; the value is read by "Войти".
+		a.toggleCheck(a.chkRemember)
 	case idLoginBtn:
 		a.doLogin()
 	case idLogout:
@@ -1347,6 +1397,7 @@ func (a *application) onCommand(wParam uintptr) bool {
 	case idAccClose:
 		a.closeAccessDialog()
 	case idSetLAN:
+		a.toggleCheck(a.chkLANOnly)
 		a.lanOnly = a.checked(a.chkLANOnly)
 		_ = a.store.Update(func(c *crypto.AppConfig) error {
 			c.Settings.LANOnly = a.lanOnly
@@ -1357,7 +1408,12 @@ func (a *application) onCommand(wParam uintptr) bool {
 		} else {
 			a.logf("Настройки: локальный режим (LAN тест без STUN) выключен")
 		}
+		// Apply immediately to a running host: recreate the network with the
+		// new mode so the host window (invite, indicator, warnings) updates
+		// right away, without restarting the app.
+		a.applyLanModeChange()
 	case idSetConsole:
+		a.toggleCheck(a.chkConsole)
 		show := a.checked(a.chkConsole)
 		_ = a.store.Update(func(c *crypto.AppConfig) error {
 			c.Settings.ShowConsole = show
@@ -1387,6 +1443,7 @@ func (a *application) onTimer() {
 	}
 	now := time.Now()
 	a.pollHostStart()
+	a.updateHover()
 
 	// Automatic reconnect: start the next attempt after the retry delay.
 	if a.clientAuto && a.autoWaiting && a.client == nil && a.screen == scrJoin && !now.Before(a.autoNextAt) {
@@ -1524,7 +1581,11 @@ func (a *application) onTimer() {
 func (a *application) refreshHostScreen() {
 	if a.hostStarting {
 		a.setColorIfChanged(a.lblConnType, blueColor)
-		a.setText(a.lblConnType, "Проверка сети: STUN, UPnP/NAT-PMP…")
+		if a.lanOnly {
+			a.setText(a.lblConnType, "Локальный режим (LAN): создание сети…")
+		} else {
+			a.setText(a.lblConnType, "Проверка сети: STUN, UPnP/NAT-PMP…")
+		}
 		a.setHostFriendRow(false)
 		a.setText(a.edInviteCode, "")
 		return

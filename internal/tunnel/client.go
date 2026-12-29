@@ -382,6 +382,22 @@ func (c *Client) handleRoster(data []byte) {
 	c.rosterMu.Unlock()
 }
 
+// RelayLocalLAN forwards a LAN discovery announcement captured on this PC's
+// local network (for example a Minecraft "Open to LAN" server started on the
+// player's computer) to the host, which relays it to the other players and to
+// its own LAN. It returns false before the connection is established, when LAN
+// relay is disabled, or when the announcement is a recent echo of one relayed
+// from the host.
+func (c *Client) RelayLocalLAN(data []byte) bool {
+	c.mu.RLock()
+	relay := c.relay
+	c.mu.RUnlock()
+	if relay == nil {
+		return false
+	}
+	return relay.relayLocalLAN(data)
+}
+
 // AddPort maps one more local port on 127.0.0.1 while already connected.
 func (c *Client) AddPort(port uint16) bool {
 	c.mu.RLock()

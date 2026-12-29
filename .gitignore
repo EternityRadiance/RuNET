@@ -2,6 +2,8 @@
 /runet.exe
 /mc-p2p.exe
 /dist/
+/installer/payload/
+/installer/runet-installer.exe
 *.exe
 *.test
 *.out

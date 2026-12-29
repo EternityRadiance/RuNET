@@ -1430,6 +1430,7 @@ func (h *Host) newHostSession(conv uint32, sendKey, recvKey [32]byte, addr *net.
 	mux := NewMux(sess, false, h.handleStream)
 	relay := newHostUDPRelay(h, mux)
 	mux.SetUDPHandler(relay.handle)
+	mux.SetLANHandler(func(data []byte) { h.handleClientLAN(hs, data) })
 	hs.mux = mux
 	hs.udpRelay = relay
 	return hs
@@ -1449,6 +1450,7 @@ func (h *Host) newHostTCPSession(conv uint32, keys *HandshakeKeys, conn *net.TCP
 	mux := NewMux(tcpSess, false, h.handleStream)
 	relay := newHostUDPRelay(h, mux)
 	mux.SetUDPHandler(relay.handle)
+	mux.SetLANHandler(func(data []byte) { h.handleClientLAN(hs, data) })
 	hs.mux = mux
 	hs.udpRelay = relay
 	return hs
@@ -1600,6 +1602,62 @@ func (h *Host) AnnounceLAN(data []byte) {
 	h.mu.RUnlock()
 	for _, hs := range sessions {
 		_ = hs.mux.SendLAN(data)
+	}
+}
+
+// handleClientLAN handles a LAN discovery announcement captured on a player's
+// PC (frameLAN sent by that player's client). The announced game port is
+// allowed on the host, the announcement is forwarded to every other player and
+// re-broadcast into the host's own LAN, so a Minecraft "Open to LAN" server
+// started on a connected PC becomes visible to the host and to all other
+// players. The origin player is skipped (it already sees its local server) and
+// identical announcements within lanDedupeWindow are ignored so relayed copies
+// cannot loop.
+func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
+	if h.cfg.NoLANRelay || len(data) == 0 || len(data) > maxFrameData-7 {
+		return
+	}
+	if port, ok := ParseMinecraftLANPort(data); ok {
+		h.AddAllowedPort(port)
+	}
+	now := time.Now()
+	key := string(data)
+	h.lanMu.Lock()
+	if h.lanSeen == nil {
+		h.lanSeen = make(map[string]time.Time)
+	}
+	if t, ok := h.lanSeen[key]; ok && now.Sub(t) < lanDedupeWindow {
+		h.lanMu.Unlock()
+		return
+	}
+	h.lanSeen[key] = now
+	if len(h.lanSeen) > 64 {
+		for k, t := range h.lanSeen {
+			if now.Sub(t) > lanDedupeWindow {
+				delete(h.lanSeen, k)
+			}
+		}
+	}
+	conn := h.lanConn
+	h.lanMu.Unlock()
+
+	h.mu.RLock()
+	sessions := make([]*hostSession, 0, len(h.sessions))
+	for _, hs := range h.sessions {
+		sessions = append(sessions, hs)
+	}
+	h.mu.RUnlock()
+	for _, hs := range sessions {
+		if hs == origin {
+			continue
+		}
+		_ = hs.mux.SendLAN(data)
+	}
+	// Re-broadcast into the host's LAN so the host's own game sees the remote
+	// server too (lanConn is the discovery socket joined to the multicast group;
+	// our own capture loop ignores this copy via lanSeen).
+	if conn != nil {
+		_, _ = conn.WriteToUDP(data, lanMulticastAddr)
 	}
 }
 

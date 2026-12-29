@@ -32,6 +32,12 @@ go build -ldflags="-H windowsgui" -o runet.exe ./cmd/app
 
 Перед коммитом должны проходить `gofmt` (файлы отформатированы), `go vet ./...` и все тесты. Тесты лежат в `/tests` (плюс небольшие модульные тесты в `internal/crypto` и `internal/tunnel`); сетевые тесты работают на loopback и не требуют интернета, реальный STUN проверяется утилитой `go run ./cmd/stuncheck`.
 
+Установщик — отдельный вложенный Go-модуль `installer/` (в корневой `./...` не входит). Его payload (`installer/payload/runet.exe.gz`) генерируется скриптом `scripts/package.ps1` и в git не хранится. Полная сборка релиза (portable ZIP + setup EXE в `dist/`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Version 0.1.0
+```
+
 ## Правила
 
 - Не коммитить сборки (`runet.exe`, `*.exe`), логи (`logs/`), `config.dat` и временные файлы — они перечислены в `.gitignore`.

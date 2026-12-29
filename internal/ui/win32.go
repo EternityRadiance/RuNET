@@ -17,6 +17,8 @@ var (
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 	comctl32 = windows.NewLazySystemDLL("comctl32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
+	uxtheme  = windows.NewLazySystemDLL("uxtheme.dll")
 )
 
 var (
@@ -63,6 +65,19 @@ var (
 	procSystemParametersInfoW  = user32.NewProc("SystemParametersInfoW")
 	procSetWindowPos           = user32.NewProc("SetWindowPos")
 	procGetFocus               = user32.NewProc("GetFocus")
+	procGetCursorPos           = user32.NewProc("GetCursorPos")
+	procWindowFromPoint        = user32.NewProc("WindowFromPoint")
+	procDrawTextW              = user32.NewProc("DrawTextW")
+	procSetWindowTheme         = uxtheme.NewProc("SetWindowTheme")
+	procDwmSetWindowAttribute  = dwmapi.NewProc("DwmSetWindowAttribute")
+	procCreatePen              = gdi32.NewProc("CreatePen")
+	procSelectObject           = gdi32.NewProc("SelectObject")
+	procRoundRect              = gdi32.NewProc("RoundRect")
+	procSetBkMode              = gdi32.NewProc("SetBkMode")
+	procMoveToEx               = gdi32.NewProc("MoveToEx")
+	procLineTo                 = gdi32.NewProc("LineTo")
+	procFillRect               = user32.NewProc("FillRect")
+	procCallWindowProcW        = user32.NewProc("CallWindowProcW")
 
 	procCreateFontW      = gdi32.NewProc("CreateFontW")
 	procDeleteObject     = gdi32.NewProc("DeleteObject")
@@ -102,6 +117,8 @@ const (
 	wmDestroy        = 0x0002
 	wmSize           = 0x0005
 	wmSetFont        = 0x0030
+	wmGetFont        = 0x0031
+	wmDrawItem       = 0x002B
 	wmCommand        = 0x0111
 	wmTimer          = 0x0113
 	wmClose          = 0x0010
@@ -148,8 +165,21 @@ const (
 	bsCheckBox   = 0x0002
 	bsAutoCheck  = 0x0003
 	bsGroupBox   = 0x0007
+	bsOwnerDraw  = 0x000B
 	bsLeftText   = 0x0020
 	bsNotify     = 0x2000
+
+	odsSelected = 0x0001
+	odsDisabled = 0x0004
+	odsFocus    = 0x0010
+	odtButton   = 4
+
+	dtCenter      = 0x00000001
+	dtVCenter     = 0x00000004
+	dtSingleLine  = 0x00000020
+	dtNoPrefix    = 0x00000800
+	dtEndEllipsis = 0x00008000
+	psSolid       = 0
 
 	esLeft        = 0x0000
 	esCenter      = 0x0001
@@ -180,6 +210,17 @@ const (
 	emSetCueBanner = 0x1501
 	emReplaceSel   = 0x00C2
 	emScrollCaret  = 0x00B7
+	emSetMargins   = 0x00D3
+	ecLeftMargin   = 0x0001
+	ecRightMargin  = 0x0002
+
+	nmCustomDraw       = -12
+	cddsPrePaint       = 0x00000001
+	cddsItemPrePaint   = 0x00010001
+	cdrfDoDefault      = 0x00000000
+	cdrfNewFont        = 0x00000002
+	cdrfSkipDefault    = 0x00000004
+	cdrfNotifyItemDraw = 0x00000020
 
 	bnClicked = 0
 
@@ -192,13 +233,17 @@ const (
 	lvsExGridLines     = 0x00000001
 	lvsExDoubleBuffer  = 0x00010000
 
-	lvmFirst        = 0x1000
-	lvmDeleteAll    = lvmFirst + 9
-	lvmGetNextItem  = lvmFirst + 12
-	lvmSetItemState = lvmFirst + 43
-	lvmInsertItemW  = lvmFirst + 77
-	lvmInsertColW   = lvmFirst + 97
-	lvmSetItemTextW = lvmFirst + 116
+	lvmFirst          = 0x1000
+	lvmSetBkColor     = lvmFirst + 1
+	lvmDeleteAll      = lvmFirst + 9
+	lvmGetNextItem    = lvmFirst + 12
+	lvmGetHeader      = lvmFirst + 31
+	lvmSetTextColor   = lvmFirst + 36
+	lvmSetTextBkColor = lvmFirst + 38
+	lvmSetItemState   = lvmFirst + 43
+	lvmInsertItemW    = lvmFirst + 77
+	lvmInsertColW     = lvmFirst + 97
+	lvmSetItemTextW   = lvmFirst + 116
 
 	lvmSetExtendedStyle = lvmFirst + 54
 	lvniSelected        = 0x0002
@@ -279,6 +324,30 @@ type nmhdr struct {
 	IdFrom   uintptr
 	Code     int32
 	_        int32
+}
+
+// nmCustomDrawData mirrors Win32 NMCUSTOMDRAW (x64 layout) for WM_NOTIFY.
+type nmCustomDrawData struct {
+	Hdr         nmhdr
+	DwDrawStage uint32
+	Hdc         uintptr
+	Rc          rect
+	DwItemSpec  uintptr
+	UItemState  uint32
+	LItemlParam uintptr
+}
+
+// drawItemStruct mirrors Win32 DRAWITEMSTRUCT (x64 layout) for WM_DRAWITEM.
+type drawItemStruct struct {
+	CtlType    uint32
+	CtlID      uint32
+	ItemID     uint32
+	ItemAction uint32
+	ItemState  uint32
+	HwndItem   uintptr
+	HDC        uintptr
+	RcItem     rect
+	ItemData   uintptr
 }
 
 type logFontW struct {

@@ -105,6 +105,7 @@ var (
 func Run() int {
 	runtime.LockOSThread()
 	initCommonControls()
+	enableProcessDarkMode()
 
 	store, warning, err := openConfigStore()
 	if err != nil {
@@ -119,6 +120,11 @@ func Run() int {
 		store:       store,
 		startTime:   time.Now(),
 		textColors:  make(map[uintptr]uint32),
+		btnKinds:    make(map[uintptr]buttonKind),
+		checks:      make(map[uintptr]bool),
+		hdrTitles:   make(map[uintptr][]string),
+		lvOrig:      make(map[uintptr]uintptr),
+		chkOrig:     make(map[uintptr]uintptr),
 		copyUntil:   make(map[uintptr]time.Time),
 		copyOldText: make(map[uintptr]string),
 		last:        make(map[uintptr]string),
@@ -208,10 +214,21 @@ type application struct {
 	fontMonoSmall uintptr
 	fontSymbol    uintptr
 
-	brushWindow uintptr
-	brushBg     uintptr
+	brushWindow uintptr // kept for compatibility: solid input background
+	brushBg     uintptr // dark window background
+	brushInput  uintptr // dark edit/list background
 
 	textColors map[uintptr]uint32
+	// Owner-drawn controls (modern dark buttons and checkboxes).
+	btnKinds map[uintptr]buttonKind
+	checks   map[uintptr]bool
+	hoverBtn uintptr
+	// Column titles per list-view header window (dark custom-drawn header).
+	hdrTitles map[uintptr][]string
+	lvOrig    map[uintptr]uintptr // original list-view WndProc (subclassing)
+	lvProc    uintptr             // shared list-view subclass callback
+	chkOrig   map[uintptr]uintptr // original checkbox WndProc (BM_GETCHECK/BM_SETCHECK)
+	chkProc   uintptr             // shared checkbox subclass callback
 
 	// Login screen.
 	lblLoginTitle, lblLoginSub        uintptr
@@ -279,6 +296,7 @@ type application struct {
 
 	host         *tunnel.Host
 	hostStarting bool
+	hostRestart  bool // restart the host with new settings once startup finishes
 	hostResultCh chan hostResult
 
 	client *tunnel.Client
@@ -377,10 +395,13 @@ func (a *application) createWindow() error {
 	a.fontMono = createFont(a.dpi, 12, fwNormal, "Consolas")
 	a.fontMonoSmall = createFont(a.dpi, 11, fwNormal, "Consolas")
 	a.fontSymbol = createFont(a.dpi, 14, fwNormal, "Segoe UI Symbol")
-	a.brushWindow = call(procGetSysColorBrush, colorWindow)
-	a.brushBg = createSolidBrush(249, 249, 249)
+	a.brushWindow = createSolidBrush(36, 40, 48)
+	a.brushBg = createSolidBrush(24, 26, 31)
+	a.brushInput = createSolidBrush(36, 40, 48)
 
 	mainProcCallback = syscall.NewCallback(wndProc)
+	a.lvProc = syscall.NewCallback(lvSubclassProc)
+	a.chkProc = syscall.NewCallback(chkSubclassProc)
 	dlgAccessProcCallback = syscall.NewCallback(dlgAccessProc)
 	dlgSettingsProcCallback = syscall.NewCallback(dlgSettingsProc)
 	dlgPortProcCallback = syscall.NewCallback(dlgPortProc)
@@ -422,6 +443,7 @@ func (a *application) createWindow() error {
 		return errors.New("CreateWindowExW failed")
 	}
 	a.hwnd = hwnd
+	applyWindowChrome(hwnd)
 
 	a.buildLoginScreen()
 	a.buildHeader()
@@ -473,23 +495,118 @@ func (a *application) label(parent uintptr, text string, style uint32, x, y, w, 
 	return a.ctrl(parent, "STATIC", text, style|ssNoPrefix, 0, x, y, w, h, 0, font)
 }
 
+// edit creates a flat dark input field: the bright system border is replaced
+// by the contrast between the input background and the window background, and
+// a small inner horizontal margin keeps the caret/text away from the edge.
 func (a *application) edit(parent uintptr, text string, style uint32, x, y, w, h int, id int, font uintptr) uintptr {
-	return a.ctrl(parent, "EDIT", text, wsTabStop|wsBorder|style, wsExClientEdge, x, y, w, h, id, font)
+	ed := a.ctrl(parent, "EDIT", text, wsTabStop|style, 0, x, y, w, h, id, font)
+	if ed != 0 {
+		allowDarkWindow(ed)
+		ml := uintptr(a.sx(8))
+		call(procSendMessageW, ed, emSetMargins, ecLeftMargin|ecRightMargin, ml|ml<<16)
+	}
+	return ed
 }
 
+// button creates an owner-drawn (modern dark) push button. Its visual style
+// (primary / secondary / danger) is derived from the control ID.
 func (a *application) button(parent uintptr, text string, x, y, w, h int, id int, font uintptr) uintptr {
-	return a.ctrl(parent, "BUTTON", text, wsTabStop|bsPushButton|bsNotify, 0, x, y, w, h, id, font)
+	btn := a.ctrl(parent, "BUTTON", text, wsTabStop|bsOwnerDraw|bsNotify, 0, x, y, w, h, id, font)
+	if btn != 0 && a.btnKinds != nil {
+		a.btnKinds[btn] = defaultButtonKind(id)
+	}
+	return btn
 }
 
+// checkbox creates an owner-drawn dark checkbox. The checked state is kept in
+// a.checks and toggled by onCommand (BS_OWNERDRAW does not auto-toggle).
 func (a *application) checkbox(parent uintptr, text string, x, y, w, h int, id int, font uintptr) uintptr {
-	return a.ctrl(parent, "BUTTON", text, wsTabStop|bsAutoCheck|bsNotify, 0, x, y, w, h, id, font)
+	chk := a.ctrl(parent, "BUTTON", text, wsTabStop|bsOwnerDraw|bsNotify, 0, x, y, w, h, id, font)
+	if chk != 0 && a.checks != nil {
+		a.checks[chk] = false
+	}
+	// Subclass the checkbox so BM_GETCHECK / BM_SETCHECK keep working
+	// (BS_OWNERDRAW does not store the check state itself).
+	if chk != 0 && a.chkProc != 0 && a.chkOrig != nil {
+		if orig := call(procGetWindowLongPtrW, chk, gwlpWndProc); orig != 0 {
+			a.chkOrig[chk] = orig
+			call(procSetWindowLongPtrW, chk, gwlpWndProc, a.chkProc)
+		}
+	}
+	return chk
+}
+
+// chkSubclassProc adds classic checkbox behaviour (BM_GETCHECK/BM_SETCHECK) to
+// owner-drawn checkboxes; the visual state lives in a.checks.
+func chkSubclassProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	app := currentApp
+	if app != nil {
+		switch message {
+		case bmGetCheck:
+			if app.checks[hwnd] {
+				return bstChecked
+			}
+			return bstUnchecked
+		case bmSetCheck:
+			on := wParam == bstChecked
+			if app.checks[hwnd] != on {
+				app.checks[hwnd] = on
+				call(procInvalidateRect, hwnd, 0, 0)
+			}
+			return 0
+		}
+		if orig := app.chkOrig[hwnd]; orig != 0 {
+			r, _, _ := procCallWindowProcW.Call(orig, hwnd, uintptr(message), wParam, lParam)
+			return r
+		}
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	return r
 }
 
 func (a *application) listView(parent uintptr, id int, x, y, w, h int) uintptr {
 	style := uint32(wsTabStop | lvsReport | lvsSingleSel | lvsShowSelAlways | lvsNoSortHeader)
-	lv := a.ctrl(parent, "SysListView32", "", style, wsExClientEdge, x, y, w, h, id, a.fontNormal)
-	call(procSendMessageW, lv, lvmSetExtendedStyle, 0, uintptr(lvsExFullRowSelect|lvsExGridLines|lvsExDoubleBuffer))
+	lv := a.ctrl(parent, "SysListView32", "", style, 0, x, y, w, h, id, a.fontNormal)
+	call(procSendMessageW, lv, lvmSetExtendedStyle, 0, uintptr(lvsExFullRowSelect|lvsExDoubleBuffer))
+	// Dark list colours; the header is custom-drawn in onNotify.
+	call(procSendMessageW, lv, lvmSetBkColor, 0, uintptr(colListBg))
+	call(procSendMessageW, lv, lvmSetTextBkColor, 0, uintptr(colListBg))
+	call(procSendMessageW, lv, lvmSetTextColor, 0, uintptr(colText))
+	allowDarkWindow(lv)
+	if hdr := call(procSendMessageW, lv, lvmGetHeader, 0, 0); hdr != 0 {
+		allowDarkWindow(hdr)
+	}
+	// Subclass the list view to intercept the reflected NM_CUSTOMDRAW of its
+	// header (header notifications go to the list view, not to its parent).
+	if lv != 0 && a.lvProc != 0 && a.lvOrig != nil {
+		orig := call(procGetWindowLongPtrW, lv, gwlpWndProc)
+		if orig != 0 {
+			a.lvOrig[lv] = orig
+			call(procSetWindowLongPtrW, lv, gwlpWndProc, a.lvProc)
+		}
+	}
 	return lv
+}
+
+const gwlpWndProc = ^uintptr(3) // GWLP_WNDPROC = -4
+
+// lvSubclassProc forwards list-view messages to the original WndProc and
+// handles the dark custom-drawn header (NM_CUSTOMDRAW) itself.
+func lvSubclassProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	app := currentApp
+	if app != nil {
+		if message == wmNotify {
+			if r, ok := app.onNotify(lParam); ok {
+				return r
+			}
+		}
+		if orig := app.lvOrig[hwnd]; orig != 0 {
+			r, _, _ := procCallWindowProcW.Call(orig, hwnd, uintptr(message), wParam, lParam)
+			return r
+		}
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
+	return r
 }
 
 func (a *application) lvAddColumn(lv uintptr, idx int, title string, width int) {
@@ -498,6 +615,17 @@ func (a *application) lvAddColumn(lv uintptr, idx int, title string, width int) 
 	call(procSendMessageW, lv, lvmInsertColW, uintptr(idx), uip(unsafe.Pointer(&col)))
 	runtime.KeepAlive(txt)
 	runtime.KeepAlive(&col)
+	// Remember the caption for the dark custom-drawn header.
+	if a.hdrTitles != nil {
+		if hdr := call(procSendMessageW, lv, lvmGetHeader, 0, 0); hdr != 0 {
+			titles := a.hdrTitles[hdr]
+			for len(titles) <= idx {
+				titles = append(titles, "")
+			}
+			titles[idx] = title
+			a.hdrTitles[hdr] = titles
+		}
+	}
 }
 
 func (a *application) lvSetRows(lv uintptr, rows [][]string) {
@@ -533,6 +661,7 @@ func (a *application) lvSelectRow(lv uintptr, idx int) {
 func (a *application) buildLoginScreen() {
 	m := a.hwnd
 	a.lblLoginTitle = a.label(m, "RuNET", ssCenter, 0, 58, 420, 40, a.fontTitle)
+	a.textColors[a.lblLoginTitle] = colAccent
 	a.lblLoginSub = a.label(m, "Защищённая локальная сеть", ssCenter, 0, 100, 420, 20, a.fontSmall)
 	a.textColors[a.lblLoginSub] = hintGrayColor
 	a.lblLoginCap = a.label(m, "Логин", ssLeft, 60, 160, 300, 16, a.fontSmall)
@@ -595,9 +724,9 @@ func (a *application) buildHostScreen() {
 	a.lblMembersCaption = a.label(m, "Участники сети", ssLeft, 16, 162, 200, 16, a.fontSmall)
 	a.textColors[a.lblMembersCaption] = hintGrayColor
 	a.lvMembers = a.listView(m, idMembersList, 16, 178, 388, 192)
-	a.lvAddColumn(a.lvMembers, 0, "Логин", 150)
-	a.lvAddColumn(a.lvMembers, 1, "Статус", 104)
-	a.lvAddColumn(a.lvMembers, 2, "Пинг", 110)
+	a.lvAddColumn(a.lvMembers, 0, "Логин", 156)
+	a.lvAddColumn(a.lvMembers, 1, "Статус", 110)
+	a.lvAddColumn(a.lvMembers, 2, "Пинг", 122)
 	// Firewall warning strip (empty unless Windows Firewall blocks inbound
 	// connections for runet.exe on Private/Public profiles).
 	a.lblHostWarn = a.label(m, "", ssLeft, 16, 374, 388, 30, a.fontSmall)
@@ -664,6 +793,7 @@ func (a *application) createDialogWindow(class, title string, w, h int, proc uin
 	runtime.KeepAlive(cls)
 	runtime.KeepAlive(txt)
 	_ = proc
+	applyWindowChrome(hwnd)
 	a.centerOnMain(hwnd)
 	return hwnd
 }
@@ -683,8 +813,8 @@ func (a *application) buildDialogs() {
 	a.lblAccTitle = a.label(d, "Разрешённые пользователи (0 / 20)", ssLeft, 16, 12, 348, 18, a.fontSmall)
 	a.textColors[a.lblAccTitle] = hintGrayColor
 	a.lvAcc = a.listView(d, idAccList, 16, 34, 348, 144)
-	a.lvAddColumn(a.lvAcc, 0, "Логин", 140)
-	a.lvAddColumn(a.lvAcc, 1, "Добавлен", 190)
+	a.lvAddColumn(a.lvAcc, 0, "Логин", 150)
+	a.lvAddColumn(a.lvAcc, 1, "Добавлен", 198)
 	lblL := a.label(d, "Логин", ssLeft, 16, 188, 160, 16, a.fontSmall)
 	a.textColors[lblL] = hintGrayColor
 	a.edAccLogin = a.edit(d, "", esAutoHScroll, 16, 206, 160, 26, idAccLogin, a.fontNormal)
@@ -726,6 +856,17 @@ func (a *application) buildDialogs() {
 func (a *application) show() {
 	call(procShowWindow, a.hwnd, swShow)
 	call(procUpdateWindow, a.hwnd)
+	// Re-apply the OS dark theme once the controls are visible (some system
+	// parts only pick it up after the window is shown).
+	allowDarkWindow(a.hwnd)
+	for _, lv := range []uintptr{a.lvMembers, a.lvAcc} {
+		if lv != 0 {
+			allowDarkWindow(lv)
+			if hdr := call(procSendMessageW, lv, lvmGetHeader, 0, 0); hdr != 0 {
+				allowDarkWindow(hdr)
+			}
+		}
+	}
 	call(procSetForegroundWindow, a.hwnd)
 }
 
@@ -786,15 +927,30 @@ func (a *application) setTextForce(h uintptr, s string) {
 }
 
 func (a *application) checked(h uintptr) bool {
-	return call(procSendMessageW, h, bmGetCheck, 0, 0) == bstChecked
+	if a.checks == nil {
+		return false
+	}
+	return a.checks[h]
 }
 
 func (a *application) setChecked(h uintptr, on bool) {
-	v := uintptr(bstUnchecked)
-	if on {
-		v = bstChecked
+	if h == 0 || a.checks == nil {
+		return
 	}
-	call(procSendMessageW, h, bmSetCheck, v, 0)
+	if cur, ok := a.checks[h]; ok && cur == on {
+		return
+	}
+	a.checks[h] = on
+	call(procInvalidateRect, h, 0, 0)
+}
+
+// toggleCheck flips an owner-drawn checkbox (called from BN_CLICKED).
+func (a *application) toggleCheck(h uintptr) {
+	if h == 0 || a.checks == nil {
+		return
+	}
+	a.checks[h] = !a.checks[h]
+	call(procInvalidateRect, h, 0, 0)
 }
 
 func (a *application) enable(h uintptr, on bool) {
@@ -839,6 +995,16 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if app != nil && app.onCommand(wParam) {
 			return 0
 		}
+	case wmDrawItem:
+		if app != nil && app.onDrawItem(lParam) {
+			return 1
+		}
+	case wmNotify:
+		if app != nil {
+			if r, ok := app.onNotify(lParam); ok {
+				return r
+			}
+		}
 	case wmTimer:
 		if app != nil && wParam == timerID {
 			app.onTimer()
@@ -876,6 +1042,16 @@ func dlgAccessProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr
 		if app != nil && app.onCommand(wParam) {
 			return 0
 		}
+	case wmDrawItem:
+		if app != nil && app.onDrawItem(lParam) {
+			return 1
+		}
+	case wmNotify:
+		if app != nil {
+			if r, ok := app.onNotify(lParam); ok {
+				return r
+			}
+		}
 	case wmCtlColorStatic, wmCtlColorEdit, wmCtlColorBtn:
 		if app != nil {
 			if r, ok := app.onCtlColor(wParam, lParam, message); ok {
@@ -898,6 +1074,16 @@ func dlgSettingsProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintp
 	case wmCommand:
 		if app != nil && app.onCommand(wParam) {
 			return 0
+		}
+	case wmDrawItem:
+		if app != nil && app.onDrawItem(lParam) {
+			return 1
+		}
+	case wmNotify:
+		if app != nil {
+			if r, ok := app.onNotify(lParam); ok {
+				return r
+			}
 		}
 	case wmCtlColorStatic, wmCtlColorEdit, wmCtlColorBtn:
 		if app != nil {
@@ -922,6 +1108,16 @@ func dlgPortProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if app != nil && app.onCommand(wParam) {
 			return 0
 		}
+	case wmDrawItem:
+		if app != nil && app.onDrawItem(lParam) {
+			return 1
+		}
+	case wmNotify:
+		if app != nil {
+			if r, ok := app.onNotify(lParam); ok {
+				return r
+			}
+		}
 	case wmCtlColorStatic, wmCtlColorEdit, wmCtlColorBtn:
 		if app != nil {
 			if r, ok := app.onCtlColor(wParam, lParam, message); ok {
@@ -938,23 +1134,53 @@ func dlgPortProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	return r
 }
 
+// editControls reports whether ctl is one of the edit fields (read-only edits
+// receive WM_CTLCOLORSTATIC, so they are recognised by handle, not message).
+func (a *application) isEditControl(ctl uintptr) bool {
+	if ctl == 0 {
+		return false
+	}
+	for _, h := range []uintptr{
+		a.edLogin, a.edPassword, a.edInviteCode, a.edFriendCode,
+		a.edJoinInvite, a.edReplyCode, a.edConsole,
+		a.edAccLogin, a.edAccPass, a.edPort,
+	} {
+		if h != 0 && h == ctl {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *application) onCtlColor(hdc, ctl uintptr, message uint32) (uintptr, bool) {
 	if hdc == 0 {
 		return 0, false
 	}
-	if message == wmCtlColorEdit || ctl == a.edInviteCode {
-		call(procSetBkColor, hdc, 0x00FFFFFF)
-		color := uintptr(0)
+	if message == wmCtlColorEdit || a.isEditControl(ctl) {
+		call(procSetBkColor, hdc, uintptr(colInputBg))
+		color := uintptr(colText)
 		if a.textColors != nil {
 			if c, ok := a.textColors[ctl]; ok {
 				color = uintptr(c)
 			}
 		}
 		call(procSetTextColor, hdc, color)
-		return a.brushWindow, true
+		br := a.brushInput
+		if br == 0 {
+			br = a.brushWindow
+		}
+		return br, true
 	}
-	call(procSetBkColor, hdc, 0x00F9F9F9)
-	color := uintptr(0)
+	if message == wmCtlColorBtn {
+		// Owner-drawn buttons paint themselves (WM_DRAWITEM); this only covers
+		// any non-custom button background.
+		call(procSetBkColor, hdc, uintptr(colBg))
+		call(procSetTextColor, hdc, uintptr(colText))
+		return a.brushBg, true
+	}
+	// Static labels: sit on the dark window/dialog background.
+	call(procSetBkColor, hdc, uintptr(colBg))
+	color := uintptr(colText)
 	if a.textColors != nil {
 		if c, ok := a.textColors[ctl]; ok {
 			color = uintptr(c)
