@@ -39,7 +39,7 @@ const (
 	appName      = "RuNET"
 	windowTitle  = "Установка RuNET"
 	clientW      = 460
-	clientH      = 300
+	clientH      = 330
 	uninstallKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\RuNET`
 
 	licenseText = `MIT License
@@ -218,13 +218,16 @@ func main() {
 		}
 		os.Exit(0)
 	}
+	// The folder picker (SHBrowseForFolderW) needs an initialized COM
+	// apartment on the UI thread.
+	call(procCoInitializeEx, 0, 2 /* COINIT_APARTMENTTHREADED */)
+	defer call(procCoUninitialize)
 	app := newInstaller(defDir)
 	if err := app.createWindow(customDir); err != nil {
 		messageBox(0, windowTitle, "Не удалось запустить установщик:\n\n"+err.Error(), mbOK|mbIconError)
 		os.Exit(1)
 	}
 	app.loop()
-	os.Exit(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +239,8 @@ var (
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
+	shell32  = windows.NewLazySystemDLL("shell32.dll")
+	ole32    = windows.NewLazySystemDLL("ole32.dll")
 
 	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
@@ -285,6 +290,11 @@ var (
 	procLineTo                = gdi32.NewProc("LineTo")
 	procGetModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
 	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
+	procSHBrowseForFolderW    = shell32.NewProc("SHBrowseForFolderW")
+	procSHGetPathFromIDListW  = shell32.NewProc("SHGetPathFromIDListW")
+	procCoTaskMemFree         = ole32.NewProc("CoTaskMemFree")
+	procCoInitializeEx        = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize        = ole32.NewProc("CoUninitialize")
 )
 
 func rgb(r, g, b byte) uint32 { return uint32(r) | uint32(g)<<8 | uint32(b)<<16 }
@@ -313,35 +323,47 @@ const (
 	wmTimer          = 0x0113
 	wmCommand        = 0x0111
 	wmCtlColorStatic = 0x0138
+	wmCtlColorEdit   = 0x0133
 	wmCtlColorBtn    = 0x0135
-	wsOverlapped     = 0x00000000
-	wsCaption        = 0x00C00000
-	wsSysMenu        = 0x00080000
-	wsMinimizeBox    = 0x00020000
-	wsChild          = 0x40000000
-	wsVisible        = 0x10000000
-	wsTabStop        = 0x00010000
-	swShow           = 5
-	bsOwnerDraw      = 0x000B
-	bsNotify         = 0x2000
-	ssLeft           = 0x0000
-	ssNoPrefix       = 0x0080
-	odsSelected      = 0x0001
-	odsDisabled      = 0x0004
-	odsFocus         = 0x0010
-	odtButton        = 4
-	dtCenter         = 0x00000001
-	dtVCenter        = 0x00000004
-	dtSingleLine     = 0x00000020
-	dtNoPrefix       = 0x00000800
-	dtEndEllipsis    = 0x00008000
-	transparent      = 1
-	psSolid          = 0
-	fwNormal         = 400
-	fwSemiBold       = 600
-	fwBold           = 700
-	mbOK             = 0x0
-	mbIconError      = 0x10
+	esAutoHScroll    = 0x0080
+	emSetMargins     = 0x00D3
+	ecLeftRight      = 0x0003
+	bifReturnOnly    = 0x0001
+	bifNewDialog     = 0x0040
+	bifEditBox       = 0x0010
+	bffmInitialized  = 0x0001
+	bffmSetSelection = 0x0467
+
+	idPath        = 104
+	idBrowse      = 105
+	wsOverlapped  = 0x00000000
+	wsCaption     = 0x00C00000
+	wsSysMenu     = 0x00080000
+	wsMinimizeBox = 0x00020000
+	wsChild       = 0x40000000
+	wsVisible     = 0x10000000
+	wsTabStop     = 0x00010000
+	swShow        = 5
+	bsOwnerDraw   = 0x000B
+	bsNotify      = 0x2000
+	ssLeft        = 0x0000
+	ssNoPrefix    = 0x0080
+	odsSelected   = 0x0001
+	odsDisabled   = 0x0004
+	odsFocus      = 0x0010
+	odtButton     = 4
+	dtCenter      = 0x00000001
+	dtVCenter     = 0x00000004
+	dtSingleLine  = 0x00000020
+	dtNoPrefix    = 0x00000800
+	dtEndEllipsis = 0x00008000
+	transparent   = 1
+	psSolid       = 0
+	fwNormal      = 400
+	fwSemiBold    = 600
+	fwBold        = 700
+	mbOK          = 0x0
+	mbIconError   = 0x10
 
 	idInstall   = 101
 	idClose     = 102
@@ -416,6 +438,53 @@ func u16(s string) *uint16 {
 	return p
 }
 
+// browseInfoW mirrors Win32 BROWSEINFOW for SHBrowseForFolderW.
+type browseInfoW struct {
+	HwndOwner      uintptr
+	PidlRoot       uintptr
+	PszDisplayName *uint16
+	LpszTitle      *uint16
+	UlFlags        uint32
+	Lpfn           uintptr
+	LParam         uintptr
+	IImage         int32
+}
+
+var browseCallback = syscall.NewCallback(func(hwnd uintptr, msg uintptr, wParam, lParam uintptr) uintptr {
+	if msg == bffmInitialized && lParam != 0 {
+		// Select the current folder in the tree when the dialog opens.
+		call(procSendMessageW, hwnd, bffmSetSelection, 1, lParam)
+	}
+	return 0
+})
+
+func browseForFolder(owner uintptr, initial string) (string, bool) {
+	title := u16("Выберите папку для установки RuNET")
+	initPtr := u16(initial)
+	display := make([]uint16, 260)
+	bi := browseInfoW{
+		HwndOwner:      owner,
+		PszDisplayName: &display[0],
+		LpszTitle:      title,
+		UlFlags:        bifReturnOnly | bifNewDialog | bifEditBox,
+		Lpfn:           browseCallback,
+		LParam:         uintptr(unsafe.Pointer(initPtr)),
+	}
+	pidl := call(procSHBrowseForFolderW, uip(unsafe.Pointer(&bi)))
+	runtime.KeepAlive(title)
+	runtime.KeepAlive(initPtr)
+	runtime.KeepAlive(bi)
+	if pidl == 0 {
+		return "", false
+	}
+	defer call(procCoTaskMemFree, pidl)
+	out := make([]uint16, 520)
+	if call(procSHGetPathFromIDListW, pidl, uip(unsafe.Pointer(&out[0]))) == 0 {
+		return "", false
+	}
+	return windows.UTF16ToString(out), true
+}
+
 func call(proc *windows.LazyProc, args ...uintptr) uintptr {
 	r, _, _ := proc.Call(args...)
 	return r
@@ -437,10 +506,13 @@ type installer struct {
 	fontBold   uintptr
 	fontTitle  uintptr
 	brushBg    uintptr
+	brushInput uintptr
 
-	lblTitle, lblSub, lblDesc, lblPath, lblStatus uintptr
-	chkDesktop                                    uintptr
-	btnInstall, btnClose                          uintptr
+	lblTitle, lblSub, lblDesc, lblPathCap, lblStatus uintptr
+	edPath                                           uintptr
+	btnBrowse                                        uintptr
+	chkDesktop                                       uintptr
+	btnInstall, btnClose                             uintptr
 
 	checks      map[uintptr]bool
 	hover       uintptr
@@ -448,7 +520,6 @@ type installer struct {
 	exePath     string
 	installDir  string
 	statusColor uint32
-	fullInstall bool
 }
 
 var current *installer
@@ -542,12 +613,12 @@ func (a *installer) createWindow(customDir string) error {
 	a.fontBold = createFont(dpi, 14, fwSemiBold, "Segoe UI")
 	a.fontTitle = createFont(dpi, 22, fwBold, "Segoe UI")
 	a.brushBg = call(procCreateSolidBrush, uintptr(cBg))
+	a.brushInput = call(procCreateSolidBrush, uintptr(rgb(36, 40, 48)))
 	a.checks = make(map[uintptr]bool)
-	a.fullInstall = customDir == ""
-	if a.fullInstall {
-		a.installDir = defaultInstallDir()
+	if customDir != "" {
+		a.installDir = filepath.Clean(customDir)
 	} else {
-		a.installDir = customDir
+		a.installDir = defaultInstallDir()
 	}
 
 	proc := syscall.NewCallback(wndProc)
@@ -593,14 +664,20 @@ func (a *installer) createWindow(customDir string) error {
 		_, _, _ = procDwmSetWindowAttrCall(hwnd, 33, &corner)
 	}
 
-	a.lblTitle = a.label(appName, 28, 20, 320, 38, a.fontTitle)
-	a.lblSub = a.label("Локальная сеть без VPN", 30, 58, 380, 18, a.fontSmall)
-	a.lblDesc = a.label("Установка для текущего пользователя — права администратора не нужны.", 30, 90, 404, 36, a.fontNormal)
-	a.lblPath = a.label("Папка установки: "+a.installDir, 30, 126, 404, 36, a.fontSmall)
-	a.chkDesktop = a.checkbox("Создать ярлык на рабочем столе", 30, 168, 380, 24, idDesktop)
-	a.lblStatus = a.label("", 30, 196, 404, 34, a.fontBold)
-	a.btnInstall = a.button("Установить", 30, 238, 210, 40, idInstall, a.fontBold)
-	a.btnClose = a.button("Закрыть", 254, 238, 120, 40, idClose, a.fontNormal)
+	a.lblTitle = a.label(appName, 28, 16, 320, 38, a.fontTitle)
+	a.lblSub = a.label("Локальная сеть без VPN", 30, 54, 380, 18, a.fontSmall)
+	a.lblDesc = a.label("Установка для текущего пользователя — права администратора не нужны.", 30, 84, 404, 36, a.fontNormal)
+	a.lblPathCap = a.label("Папка установки:", 30, 124, 300, 16, a.fontSmall)
+	a.edPath = a.ctrl(hwnd, "EDIT", a.installDir, wsTabStop|esAutoHScroll, 0, 30, 142, 332, 28, idPath, a.fontNormal)
+	if a.edPath != 0 {
+		ml := a.sx(8)
+		call(procSendMessageW, a.edPath, emSetMargins, ecLeftRight, uintptr(ml)|uintptr(ml)<<16)
+	}
+	a.btnBrowse = a.button("Обзор…", 370, 141, 68, 30, idBrowse, a.fontNormal)
+	a.chkDesktop = a.checkbox("Создать ярлык на рабочем столе", 30, 184, 380, 24, idDesktop)
+	a.lblStatus = a.label("", 30, 214, 404, 36, a.fontBold)
+	a.btnInstall = a.button("Установить", 30, 262, 210, 40, idInstall, a.fontBold)
+	a.btnClose = a.button("Закрыть", 254, 262, 120, 40, idClose, a.fontNormal)
 	call(procSetTimer, hwnd, timerHover, 200, 0)
 	return nil
 }
@@ -636,27 +713,64 @@ func (a *installer) doInstall() {
 		call(procDestroyWindow, a.hwnd)
 		return
 	}
+	// Destination chosen by the user (prefilled with the default folder and
+	// editable, or selected via "Обзор…").
+	dir := strings.TrimSpace(a.getText(a.edPath))
+	if dir == "" {
+		dir = a.installDir
+	}
+	dir = filepath.Clean(dir)
+	if !filepath.IsAbs(dir) {
+		a.installError("Укажите полный путь к папке (например, D:\\Apps\\RuNET)")
+		return
+	}
+	if fi, statErr := os.Stat(dir); statErr == nil && !fi.IsDir() {
+		a.installError("Путь указывает на файл — выберите папку")
+		return
+	}
 	a.statusColor = cDim
 	a.setText(a.lblStatus, "Установка…")
 	call(procEnableWindow, a.btnInstall, 0)
+	call(procEnableWindow, a.btnBrowse, 0)
+	call(procEnableWindow, a.edPath, 0)
 	call(procUpdateWindow, a.hwnd)
-	exePath, err := installTo(a.installDir, a.checks[a.chkDesktop], a.fullInstall)
+	exePath, err := installTo(dir, a.checks[a.chkDesktop], true)
 	if err != nil {
-		a.statusColor = cRed
-		a.setText(a.lblStatus, "Ошибка установки: "+err.Error())
 		call(procEnableWindow, a.btnInstall, 1)
-		call(procInvalidateRect, a.lblStatus, 0, 1)
+		call(procEnableWindow, a.btnBrowse, 1)
+		call(procEnableWindow, a.edPath, 1)
+		a.installError("Ошибка установки: " + err.Error())
 		return
 	}
 	a.installed = true
 	a.exePath = exePath
+	a.installDir = dir
 	a.statusColor = cGreen
-	a.setText(a.lblStatus, "Готово! RuNET установлен в "+a.installDir)
+	a.setText(a.lblStatus, "Готово! RuNET установлен в "+dir)
 	a.setText(a.btnInstall, "Запустить RuNET")
 	a.setText(a.btnClose, "Закрыть")
 	call(procEnableWindow, a.btnInstall, 1)
 	call(procInvalidateRect, a.lblStatus, 0, 1)
 	call(procInvalidateRect, a.btnInstall, 0, 0)
+}
+
+func (a *installer) installError(msg string) {
+	a.statusColor = cRed
+	a.setText(a.lblStatus, msg)
+	call(procInvalidateRect, a.lblStatus, 0, 1)
+}
+
+func (a *installer) browseFolder() {
+	if a.installed {
+		return
+	}
+	cur := strings.TrimSpace(a.getText(a.edPath))
+	if cur == "" {
+		cur = a.installDir
+	}
+	if dir, ok := browseForFolder(a.hwnd, cur); ok && strings.TrimSpace(dir) != "" {
+		a.setText(a.edPath, dir)
+	}
 }
 
 func (a *installer) onCommand(id int) {
@@ -668,6 +782,8 @@ func (a *installer) onCommand(id int) {
 	case idDesktop:
 		a.checks[a.chkDesktop] = !a.checks[a.chkDesktop]
 		call(procInvalidateRect, a.chkDesktop, 0, 0)
+	case idBrowse:
+		a.browseFolder()
 	}
 }
 
@@ -678,7 +794,7 @@ func (a *installer) updateHover() {
 	}
 	packed := uintptr(uint64(uint32(pt.X)) | uint64(uint32(pt.Y))<<32)
 	h := call(procWindowFromPoint, packed)
-	if h != a.chkDesktop && h != a.btnInstall && h != a.btnClose {
+	if h != a.chkDesktop && h != a.btnInstall && h != a.btnClose && h != a.btnBrowse {
 		h = 0
 	}
 	if h == a.hover {
@@ -825,13 +941,19 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			color := cText
 			if lParam == a.lblTitle {
 				color = cAccent
-			} else if lParam == a.lblSub || lParam == a.lblPath {
+			} else if lParam == a.lblSub || lParam == a.lblPathCap {
 				color = cDim
 			} else if lParam == a.lblStatus && a.statusColor != 0 {
 				color = a.statusColor
 			}
 			call(procSetTextColor, wParam, uintptr(color))
 			return a.brushBg
+		}
+	case wmCtlColorEdit:
+		if a != nil && wParam != 0 {
+			call(procSetBkColor, wParam, uintptr(rgb(36, 40, 48)))
+			call(procSetTextColor, wParam, uintptr(cText))
+			return a.brushInput
 		}
 	case wmClose:
 		if a != nil {
