@@ -1,0 +1,597 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/net/ipv4"
+)
+
+// DefaultPorts is the built-in pool of standard game / LAN ports that is
+// mapped automatically on both sides, so standard games need no configuration.
+// Extra ports can be added by the user ("Добавить порт игры").
+var DefaultPorts = []int{25565, 25566, 27015, 7777, 34197, 19132}
+
+const (
+	lanDiscoveryPort = 4445
+	udpFlowIdle      = 60 * time.Second
+	udpFlowSweep     = 10 * time.Second
+	lanDedupeWindow  = 2 * time.Second
+)
+
+var (
+	lanMulticastAddr = &net.UDPAddr{IP: net.IPv4(224, 0, 2, 60), Port: lanDiscoveryPort}
+	lanBroadcastAddr = &net.UDPAddr{IP: net.IPv4bcast, Port: lanDiscoveryPort}
+)
+
+// NormalizePorts returns DefaultPorts followed by extra ports, deduplicated
+// and filtered to the valid 1..65535 range.
+func NormalizePorts(extra []int) []int {
+	seen := make(map[int]bool, len(DefaultPorts)+len(extra))
+	out := make([]int, 0, len(DefaultPorts)+len(extra))
+	add := func(p int) {
+		if p >= 1 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range DefaultPorts {
+		add(p)
+	}
+	for _, p := range extra {
+		add(p)
+	}
+	return out
+}
+
+func portSet(ports []int, fallback []int) map[uint16]bool {
+	if len(ports) == 0 {
+		ports = fallback
+	}
+	m := make(map[uint16]bool, len(ports))
+	for _, p := range ports {
+		if p >= 1 && p <= 65535 {
+			m[uint16(p)] = true
+		}
+	}
+	return m
+}
+
+// Member describes one participant of the network (used in roster updates).
+type Member struct {
+	Login  string `json:"login"`
+	PingMs int    `json:"ping_ms"`
+	Host   bool   `json:"host,omitempty"`
+}
+
+// ParseMinecraftLANPort extracts the announced game port from a Minecraft
+// "Open to LAN" discovery announcement ("... [AD]12345[/AD] ...").
+func ParseMinecraftLANPort(data []byte) (uint16, bool) {
+	const open, closeTag = "[AD]", "[/AD]"
+	start := bytes.Index(data, []byte(open))
+	if start < 0 {
+		return 0, false
+	}
+	rest := data[start+len(open):]
+	end := bytes.Index(rest, []byte(closeTag))
+	if end <= 0 || end > 5 {
+		return 0, false
+	}
+	p, err := strconv.Atoi(string(rest[:end]))
+	if err != nil || p < 1 || p > 65535 {
+		return 0, false
+	}
+	return uint16(p), true
+}
+
+// ---------------------------------------------------------------------------
+// Host-side UDP relay: one connected UDP socket per (session, flowID).
+// ---------------------------------------------------------------------------
+
+type hostUDPRelay struct {
+	host *Host
+	mux  *Mux
+
+	mu     sync.Mutex
+	flows  map[uint32]*hostUDPFlow
+	closed bool
+}
+
+type hostUDPFlow struct {
+	id       uint32
+	port     uint16
+	conn     *net.UDPConn
+	lastSeen atomic.Int64
+}
+
+func newHostUDPRelay(h *Host, mux *Mux) *hostUDPRelay {
+	return &hostUDPRelay{host: h, mux: mux, flows: make(map[uint32]*hostUDPFlow)}
+}
+
+// handle processes one frameUDP from the client. The first datagram for a
+// flowID must carry the target port, which has to be in the host's allowed
+// port set; later datagrams reuse the existing flow.
+func (r *hostUDPRelay) handle(flowID uint32, port uint16, data []byte) {
+	if flowID == 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	fl := r.flows[flowID]
+	if fl != nil && port != 0 && fl.port != port {
+		r.mu.Unlock()
+		return
+	}
+	if fl == nil {
+		if port == 0 || !r.host.isPortAllowed(port) {
+			r.mu.Unlock()
+			return
+		}
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: r.host.dialIP(), Port: int(port)})
+		if err != nil {
+			r.mu.Unlock()
+			return
+		}
+		fl = &hostUDPFlow{id: flowID, port: port, conn: conn}
+		fl.lastSeen.Store(time.Now().UnixNano())
+		r.flows[flowID] = fl
+		go r.readLoop(fl)
+	}
+	fl.lastSeen.Store(time.Now().UnixNano())
+	conn := fl.conn
+	r.mu.Unlock()
+	if len(data) > 0 {
+		_, _ = conn.Write(data)
+	}
+}
+
+func (r *hostUDPRelay) readLoop(fl *hostUDPFlow) {
+	defer fl.conn.Close()
+	buf := make([]byte, 65535)
+	for {
+		_ = fl.conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := fl.conn.Read(buf)
+		if n > 0 {
+			fl.lastSeen.Store(time.Now().UnixNano())
+			data := make([]byte, n)
+			copy(data, buf[:n])
+			_ = r.mux.SendUDP(fl.id, 0, data)
+		}
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				r.mu.Lock()
+				closed := r.closed
+				r.mu.Unlock()
+				if closed {
+					return
+				}
+				if time.Since(time.Unix(0, fl.lastSeen.Load())) > udpFlowIdle {
+					r.remove(fl)
+					return
+				}
+				continue
+			}
+			r.remove(fl)
+			return
+		}
+	}
+}
+
+func (r *hostUDPRelay) remove(fl *hostUDPFlow) {
+	r.mu.Lock()
+	if cur := r.flows[fl.id]; cur == fl {
+		delete(r.flows, fl.id)
+	}
+	r.mu.Unlock()
+}
+
+func (r *hostUDPRelay) close() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	flows := make([]*hostUDPFlow, 0, len(r.flows))
+	for _, fl := range r.flows {
+		flows = append(flows, fl)
+	}
+	r.flows = make(map[uint32]*hostUDPFlow)
+	r.mu.Unlock()
+	for _, fl := range flows {
+		_ = fl.conn.Close()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Client-side relay: TCP + UDP listeners on 127.0.0.1:<port> for every mapped
+// port, plus optional LAN discovery (224.0.2.60:4445 / 255.255.255.255:4445).
+// ---------------------------------------------------------------------------
+
+type relayListener struct {
+	port      uint16
+	tcp       *net.TCPListener
+	udp       *net.UDPConn
+	closeOnce sync.Once
+}
+
+func (l *relayListener) close() {
+	l.closeOnce.Do(func() {
+		if l.tcp != nil {
+			_ = l.tcp.Close()
+		}
+		if l.udp != nil {
+			_ = l.udp.Close()
+		}
+	})
+}
+
+type udpFlowKey struct {
+	port uint16
+	src  string
+}
+
+type clientUDPFlow struct {
+	id       uint32
+	port     uint16
+	src      *net.UDPAddr
+	listener *relayListener
+	lastSeen atomic.Int64
+}
+
+type clientRelay struct {
+	mux   *Mux
+	noLAN bool
+
+	mu        sync.Mutex
+	listeners map[uint16]*relayListener
+	flows     map[uint32]*clientUDPFlow
+	flowKeys  map[udpFlowKey]uint32
+	nextFlow  uint32
+	lanSock   *net.UDPConn
+	closed    bool
+
+	closeCh   chan struct{}
+	closeOnce sync.Once
+}
+
+func newClientRelay(mux *Mux, ports []int, enableLAN bool) *clientRelay {
+	r := &clientRelay{
+		mux:       mux,
+		noLAN:     !enableLAN,
+		listeners: make(map[uint16]*relayListener),
+		flows:     make(map[uint32]*clientUDPFlow),
+		flowKeys:  make(map[udpFlowKey]uint32),
+		nextFlow:  1,
+		closeCh:   make(chan struct{}),
+	}
+	r.mu.Lock()
+	for _, p := range ports {
+		if p >= 1 && p <= 65535 {
+			r.addPortLocked(uint16(p), net.IPv4(127, 0, 0, 1))
+		}
+	}
+	r.mu.Unlock()
+	if enableLAN {
+		if sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); err == nil {
+			r.lanSock = sock
+		}
+	}
+	go r.cleanupLoop()
+	return r
+}
+
+// addPort opens TCP and UDP listeners on the given IP and port and starts
+// relaying them to the same port on the host. Existing listeners are kept.
+func (r *clientRelay) addPort(port uint16, ip net.IP) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.addPortLocked(port, ip)
+}
+
+func (r *clientRelay) addPortLocked(port uint16, ip net.IP) bool {
+	if r.closed || r.listeners[port] != nil || port == 0 {
+		return false
+	}
+	var l relayListener
+	l.port = port
+	if tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip, Port: int(port)}); err == nil {
+		l.tcp = tcp
+	}
+	if udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: int(port)}); err == nil {
+		l.udp = udp
+	}
+	if l.tcp == nil && l.udp == nil {
+		return false
+	}
+	r.listeners[port] = &l
+	if l.tcp != nil {
+		go r.serveTCP(&l)
+	}
+	if l.udp != nil {
+		go r.serveUDP(&l)
+	}
+	if r.lanSock == nil && !r.noLAN {
+		if sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); err == nil {
+			r.lanSock = sock
+		}
+	}
+	return true
+}
+
+// AddPort is called by the UI when the user adds another game port while
+// already connected: the new port is mapped on 127.0.0.1 immediately.
+func (r *clientRelay) AddPort(port uint16) bool {
+	return r.addPort(port, net.IPv4(127, 0, 0, 1))
+}
+
+func (r *clientRelay) serveTCP(l *relayListener) {
+	for {
+		tcp, err := l.tcp.AcceptTCP()
+		if err != nil {
+			return
+		}
+		go func() {
+			st, err := r.mux.OpenStream(l.port)
+			if err != nil {
+				_ = tcp.Close()
+				return
+			}
+			PumpTCP(tcp, st)
+		}()
+	}
+}
+
+func (r *clientRelay) serveUDP(l *relayListener) {
+	buf := make([]byte, 65535)
+	for {
+		n, src, err := l.udp.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if n == 0 {
+			continue
+		}
+		data := make([]byte, n)
+		copy(data, buf[:n])
+		r.forwardUDP(l, src, data)
+	}
+}
+
+func (r *clientRelay) forwardUDP(l *relayListener, src *net.UDPAddr, data []byte) {
+	if len(data) > maxFrameData-udpHeaderLen {
+		return
+	}
+	key := udpFlowKey{port: l.port, src: src.String()}
+	now := time.Now().UnixNano()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	id, ok := r.flowKeys[key]
+	if !ok {
+		id = r.nextFlow
+		r.nextFlow++
+		if r.nextFlow == 0 {
+			r.nextFlow = 1
+		}
+		fl := &clientUDPFlow{id: id, port: l.port, src: src, listener: l}
+		fl.lastSeen.Store(now)
+		r.flows[id] = fl
+		r.flowKeys[key] = id
+	} else if fl := r.flows[id]; fl != nil {
+		fl.lastSeen.Store(now)
+	}
+	r.mu.Unlock()
+	_ = r.mux.SendUDP(id, l.port, data)
+}
+
+// handleUDPFromHost writes a reply datagram back to the local application
+// through the same listener socket, so the source port matches the target.
+func (r *clientRelay) handleUDPFromHost(flowID uint32, _ uint16, data []byte) {
+	r.mu.Lock()
+	fl := r.flows[flowID]
+	r.mu.Unlock()
+	if fl == nil || fl.listener == nil || fl.listener.udp == nil {
+		return
+	}
+	fl.lastSeen.Store(time.Now().UnixNano())
+	_, _ = fl.listener.udp.WriteToUDP(data, fl.src)
+}
+
+// handleLANAnnounce runs in the mux read loop for frameLAN: it opens a mapping
+// for the announced game port (if any) and re-broadcasts the announcement on
+// the local LAN so games show the remote server in their "Local network" tab.
+func (r *clientRelay) handleLANAnnounce(data []byte) {
+	if r.noLAN || len(data) == 0 {
+		return
+	}
+	if port, ok := ParseMinecraftLANPort(data); ok {
+		// Dynamic port for LAN-discovered games: bind all interfaces so the
+		// local game may connect via either 127.0.0.1 or the PC's LAN IP.
+		r.addPort(port, net.IPv4zero)
+	}
+	r.mu.Lock()
+	sock := r.lanSock
+	closed := r.closed
+	r.mu.Unlock()
+	if sock == nil || closed {
+		return
+	}
+	_, _ = sock.WriteToUDP(data, lanMulticastAddr)
+	_, _ = sock.WriteToUDP(data, lanBroadcastAddr)
+}
+
+func (r *clientRelay) cleanupLoop() {
+	ticker := time.NewTicker(udpFlowSweep)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.closeCh:
+			return
+		case <-ticker.C:
+			now := time.Now().UnixNano()
+			r.mu.Lock()
+			for id, fl := range r.flows {
+				if now-fl.lastSeen.Load() > int64(udpFlowIdle) {
+					delete(r.flows, id)
+					delete(r.flowKeys, udpFlowKey{port: fl.port, src: fl.src.String()})
+				}
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *clientRelay) close() {
+	r.closeOnce.Do(func() {
+		close(r.closeCh)
+		r.mu.Lock()
+		r.closed = true
+		listeners := make([]*relayListener, 0, len(r.listeners))
+		for _, l := range r.listeners {
+			listeners = append(listeners, l)
+		}
+		r.listeners = make(map[uint16]*relayListener)
+		r.flows = make(map[uint32]*clientUDPFlow)
+		r.flowKeys = make(map[udpFlowKey]uint32)
+		sock := r.lanSock
+		r.lanSock = nil
+		r.mu.Unlock()
+		for _, l := range listeners {
+			l.close()
+		}
+		if sock != nil {
+			_ = sock.Close()
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Host-side LAN discovery capture (multicast 224.0.2.60:4445).
+// ---------------------------------------------------------------------------
+
+// listenLANDiscovery joins the Minecraft LAN discovery multicast group on all
+// multicast-capable IPv4 interfaces. SO_REUSEADDR allows coexistence with a
+// game that listens on the same port.
+func listenLANDiscovery() (*net.UDPConn, error) {
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var soErr error
+			if err := c.Control(func(fd uintptr) {
+				soErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+			}); err != nil {
+				return err
+			}
+			return soErr
+		},
+	}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", fmt.Sprintf("0.0.0.0:%d", lanDiscoveryPort))
+	if err != nil {
+		return nil, err
+	}
+	conn, ok := pc.(*net.UDPConn)
+	if !ok {
+		_ = pc.Close()
+		return nil, errors.New("tunnel: unexpected packet conn type")
+	}
+	p4 := ipv4.NewPacketConn(conn)
+	joined := 0
+	ifaces, _ := net.Interfaces()
+	group := &net.UDPAddr{IP: net.IPv4(224, 0, 2, 60)}
+	for i := range ifaces {
+		ifi := ifaces[i]
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 {
+			continue
+		}
+		has4 := false
+		if addrs, err := ifi.Addrs(); err == nil {
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+					has4 = true
+					break
+				}
+			}
+		}
+		if !has4 {
+			continue
+		}
+		iface := ifi
+		if err := p4.JoinGroup(&iface, group); err == nil {
+			joined++
+		}
+	}
+	if joined == 0 {
+		_ = conn.Close()
+		return nil, errors.New("tunnel: no multicast interface available")
+	}
+	return conn, nil
+}
+
+// Roster wire format (compact binary, no reflection/JSON in the hot data path):
+//
+//	[count u16] repeated count times:
+//	  [host u8][pingMs u32][loginLen u16][login bytes]
+func marshalRoster(members []Member) []byte {
+	buf := make([]byte, 2, 2+len(members)*24)
+	binary.BigEndian.PutUint16(buf, uint16(len(members)))
+	for _, m := range members {
+		var host byte
+		if m.Host {
+			host = 1
+		}
+		buf = append(buf, host)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(int32(m.PingMs)))
+		name := m.Login
+		if len(name) > 255 {
+			name = name[:255]
+		}
+		buf = binary.BigEndian.AppendUint16(buf, uint16(len(name)))
+		buf = append(buf, name...)
+	}
+	return buf
+}
+
+func unmarshalRoster(data []byte) ([]Member, error) {
+	if len(data) < 2 {
+		return nil, errors.New("tunnel: short roster")
+	}
+	n := int(binary.BigEndian.Uint16(data))
+	data = data[2:]
+	if n > 256 {
+		return nil, errors.New("tunnel: too many roster entries")
+	}
+	out := make([]Member, 0, n)
+	for i := 0; i < n; i++ {
+		if len(data) < 7 {
+			return nil, errors.New("tunnel: truncated roster")
+		}
+		host := data[0] != 0
+		ping := int(int32(binary.BigEndian.Uint32(data[1:5])))
+		l := int(binary.BigEndian.Uint16(data[5:7]))
+		data = data[7:]
+		if l > 255 || len(data) < l {
+			return nil, errors.New("tunnel: truncated roster login")
+		}
+		out = append(out, Member{Login: string(data[:l]), PingMs: ping, Host: host})
+		data = data[l:]
+	}
+	if len(data) != 0 {
+		return nil, errors.New("tunnel: trailing roster data")
+	}
+	return out, nil
+}

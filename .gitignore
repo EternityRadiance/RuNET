@@ -1,0 +1,19 @@
+# Build artifacts
+/runet.exe
+/mc-p2p.exe
+/dist/
+*.exe
+*.test
+*.out
+
+# Runtime data: diagnostic logs (./logs) and temporary files
+/logs/
+*.log
+*.tmp
+
+# OS / editors
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/
