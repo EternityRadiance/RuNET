@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -230,6 +231,8 @@ func (r *hostUDPRelay) close() {
 
 type relayListener struct {
 	port      uint16
+	owner     string // login of the player hosting the announced LAN server ("" = host)
+	lanSrv    bool   // created for a LAN announcement (binding allows LAN IP connections)
 	tcp       *net.TCPListener
 	udp       *net.UDPConn
 	closeOnce sync.Once
@@ -272,7 +275,14 @@ type clientRelay struct {
 	// lanSeen remembers announcements this client has just re-broadcast on its
 	// LAN (from the host); the capture loop ignores them to prevent loops.
 	lanSeen map[string]time.Time
-	closed  bool
+	// Local PC context for reverse relay: who we are, where our own local
+	// services listen, where LAN relays bind, and which ports we announced.
+	selfLogin string
+	dialIP    net.IP
+	lanBindIP net.IP
+	exposed   map[uint16]bool
+	logf      func(format string, args ...any)
+	closed    bool
 
 	closeCh   chan struct{}
 	closeOnce sync.Once
@@ -286,6 +296,7 @@ func newClientRelay(mux *Mux, ports []int, enableLAN bool) *clientRelay {
 		flows:     make(map[uint32]*clientUDPFlow),
 		flowKeys:  make(map[udpFlowKey]uint32),
 		lanSeen:   make(map[string]time.Time),
+		exposed:   make(map[uint16]bool),
 		nextFlow:  1,
 		closeCh:   make(chan struct{}),
 	}
@@ -301,6 +312,82 @@ func newClientRelay(mux *Mux, ports []int, enableLAN bool) *clientRelay {
 	}
 	go r.cleanupLoop()
 	return r
+}
+
+// setLocalConfig sets the local PC context used for LAN announcements: own
+// login (to ignore our own echoes), where this PC's services listen (dialIP,
+// default 127.0.0.1) and where relay listeners for announced LAN ports bind
+// (lanBindIP, default 0.0.0.0). Must be called before ports are added.
+func (r *clientRelay) setLocalConfig(login string, dialIP, lanBindIP net.IP, logf func(format string, args ...any)) {
+	r.mu.Lock()
+	r.logf = logf
+	r.selfLogin = strings.TrimSpace(login)
+	if v4 := dialIP.To4(); v4 != nil {
+		r.dialIP = v4
+	} else {
+		r.dialIP = net.IPv4(127, 0, 0, 1)
+	}
+	if v4 := lanBindIP.To4(); v4 != nil {
+		r.lanBindIP = v4
+	}
+	r.mu.Unlock()
+}
+
+// handleIncomingStream serves a stream opened by the host to a service on this
+// PC (a Minecraft "Open to LAN" server this player announced earlier). Only
+// ports this client actually announced on its LAN are reachable.
+func (r *clientRelay) handleIncomingStream(st *Stream, port uint16) {
+	r.mu.Lock()
+	exposed := r.exposed[port]
+	dialIP := r.dialIP
+	logf := r.logf
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || !exposed || dialIP == nil {
+		st.Abort()
+		return
+	}
+	// Try 127.0.0.1 first; if the game binds only a LAN address, fall back to
+	// the active IPv4 addresses of this PC.
+	candidates := []net.IP{dialIP}
+	if dialIP.Equal(net.IPv4(127, 0, 0, 1)) {
+		ifaces, _ := net.Interfaces()
+		for _, ifi := range ifaces {
+			if ifi.Flags&net.FlagUp == 0 {
+				continue
+			}
+			addrs, _ := ifi.Addrs()
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok {
+					if v4 := ipn.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
+						candidates = append(candidates, v4)
+					}
+				}
+			}
+		}
+	}
+	var tcp net.Conn
+	var lastErr error
+	for _, ip := range candidates {
+		target := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+		conn, err := net.DialTimeout("tcp4", target, 4*time.Second)
+		if err == nil {
+			tcp = conn
+			break
+		}
+		lastErr = err
+	}
+	if tcp == nil {
+		if logf != nil {
+			logf("LAN: не удалось подключиться к локальному серверу на порту %d: %v", port, lastErr)
+		}
+		st.Abort()
+		return
+	}
+	if logf != nil {
+		logf("LAN: входящее подключение из сети → локальный сервис %s (порт %d)", tcp.RemoteAddr(), port)
+	}
+	PumpTCP(tcp, st)
 }
 
 // initLANSocket joins the Minecraft LAN discovery multicast group so the client
@@ -373,6 +460,30 @@ func (r *clientRelay) addPortLocked(port uint16, ip net.IP) bool {
 	return true
 }
 
+// addLANPort opens a local relay for a Minecraft LAN announcement and records
+// the login of the player hosting that server ("" = the host itself). Local
+// connections to the port are routed to that player's PC.
+func (r *clientRelay) addLANPort(port uint16, owner string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if l := r.listeners[port]; l != nil {
+		if l.lanSrv {
+			l.owner = owner // server owner may have changed (reconnect)
+		}
+		return
+	}
+	bind := net.IPv4zero
+	if r.lanBindIP != nil {
+		bind = r.lanBindIP
+	}
+	if r.addPortLocked(port, bind) {
+		if l := r.listeners[port]; l != nil {
+			l.lanSrv = true
+			l.owner = owner
+		}
+	}
+}
+
 // AddPort is called by the UI when the user adds another game port while
 // already connected: the new port is mapped on 127.0.0.1 immediately.
 func (r *clientRelay) AddPort(port uint16) bool {
@@ -386,7 +497,18 @@ func (r *clientRelay) serveTCP(l *relayListener) {
 			return
 		}
 		go func() {
-			st, err := r.mux.OpenStream(l.port)
+			var st *Stream
+			var err error
+			r.mu.Lock()
+			owner := l.owner
+			r.mu.Unlock()
+			if owner != "" && !strings.EqualFold(owner, r.selfLogin) {
+				// Server runs on another player's PC: the host relays the
+				// stream to that player.
+				st, err = r.mux.OpenStreamTo(l.port, owner)
+			} else {
+				st, err = r.mux.OpenStream(l.port)
+			}
 			if err != nil {
 				_ = tcp.Close()
 				return
@@ -460,14 +582,32 @@ func (r *clientRelay) handleUDPFromHost(flowID uint32, _ uint16, data []byte) {
 // "Local network" tab. Only the multicast group is used: sending the same
 // announcement to 255.255.255.255 as well made Minecraft on Windows list the
 // server twice (a wildcard UDP listener receives both copies).
-func (r *clientRelay) handleLANAnnounce(data []byte) {
+func (r *clientRelay) handleLANAnnounce(owner string, data []byte) {
 	if r.noLAN || len(data) == 0 || len(data) > maxFrameData-7 {
 		return
 	}
+	// Never echo an announcement of a server running on this very PC back into
+	// our own LAN (the host already skips the origin, this is a safety net).
+	if owner != "" && strings.EqualFold(strings.TrimSpace(owner), r.selfLogin) {
+		return
+	}
 	if port, ok := ParseMinecraftLANPort(data); ok {
-		// Dynamic port for LAN-discovered games: bind all interfaces so the
-		// local game may connect via either 127.0.0.1 or the PC's LAN IP.
-		r.addPort(port, net.IPv4zero)
+		r.mu.Lock()
+		existed := r.listeners[port] != nil
+		logf := r.logf
+		r.mu.Unlock()
+		// Dynamic port for LAN-discovered games: bind all interfaces (or the
+		// configured test address) so the local game may connect via either
+		// 127.0.0.1 or the PC's LAN IP. Connections are routed to the player
+		// whose PC hosts the announced server.
+		r.addLANPort(port, owner)
+		if !existed && logf != nil {
+			if owner == "" {
+				logf("LAN: сервер хоста на порту %d — открываю локальный relay", port)
+			} else {
+				logf("LAN: сервер игрока %q на порту %d — открываю локальный relay (подключение пойдёт через хост к его ПК)", owner, port)
+			}
+		}
 	}
 	now := time.Now()
 	r.mu.Lock()
@@ -528,12 +668,31 @@ func (r *clientRelay) relayLocalLAN(data []byte) bool {
 		r.mu.Unlock()
 		return false
 	}
+	// Remember that this PC exposes this port: the host may open a stream to
+	// our local service for this announced LAN server.
+	exposedPort := uint16(0)
+	newlyExposed := false
+	if port, ok := ParseMinecraftLANPort(data); ok {
+		if r.exposed == nil {
+			r.exposed = make(map[uint16]bool)
+		}
+		if !r.exposed[port] {
+			newlyExposed = true
+		}
+		r.exposed[port] = true
+		exposedPort = port
+	}
 	mux := r.mux
+	logf := r.logf
 	r.mu.Unlock()
 	if mux == nil {
 		return false
 	}
-	return mux.SendLAN(data) == nil
+	ok := mux.SendLAN(data) == nil
+	if ok && newlyExposed && logf != nil {
+		logf("LAN: локальный сервер на порту %d — анонс отправлен хосту и остальным игрокам", exposedPort)
+	}
+	return ok
 }
 
 func (r *clientRelay) cleanupLoop() {

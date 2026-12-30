@@ -81,11 +81,13 @@ type ClientConfig struct {
 	Invite             string
 	Login              string
 	Password           string
-	Ports              []int // local ports to relay (TCP+UDP); nil = DefaultPorts
-	NoLANRelay         bool  // disable LAN discovery re-broadcast (enabled by default)
-	LANOnly            bool  // local mode: no STUN, only LAN/manual endpoints and no hint STUN
-	PreferredLocalPort int   // try to bind this local UDP port (saved reconnect); 0 = ephemeral
-	DisableTCPFallback bool  // do not use the TCP simultaneous-open fallback channel
+	Ports              []int  // local ports to relay (TCP+UDP); nil = DefaultPorts
+	NoLANRelay         bool   // disable LAN discovery re-broadcast (enabled by default)
+	LANOnly            bool   // local mode: no STUN, only LAN/manual endpoints and no hint STUN
+	PreferredLocalPort int    // try to bind this local UDP port (saved reconnect); 0 = ephemeral
+	DisableTCPFallback bool   // do not use the TCP simultaneous-open fallback channel
+	DialIP             net.IP // where this PC's own local services listen (default 127.0.0.1; tests may use 127.0.0.2)
+	LANBindIP          net.IP // bind address for LAN relay listeners (default 0.0.0.0; tests use a loopback alias)
 	STUNServers        []string
 	STUNTimeout        time.Duration
 	IdleTimeout        time.Duration
@@ -385,6 +387,20 @@ func (c *Client) handleRoster(data []byte) {
 	c.rosterMu.Lock()
 	c.roster = members
 	c.rosterMu.Unlock()
+}
+
+// handleHostStream serves a stream opened by the host to a local service on
+// this PC (used when other players or the host connect to a LAN server that
+// this player announced). Only ports announced on the local LAN are reachable.
+func (c *Client) handleHostStream(st *Stream, port uint16) {
+	c.mu.RLock()
+	relay := c.relay
+	c.mu.RUnlock()
+	if relay == nil {
+		st.Abort()
+		return
+	}
+	relay.handleIncomingStream(st, port)
 }
 
 // RelayLocalLAN forwards a LAN discovery announcement captured on this PC's
@@ -829,14 +845,16 @@ func (c *Client) run() {
 	var sess *kcpSession
 	var tcpSess *tcpSecureSession
 	var mux *Mux
+	onHostStream := func(st *Stream, port uint16) { c.handleHostStream(st, port) }
 	if acc.transport == "tcp" {
 		tcpSess = newTCPSecureSession(acc.tcpConn, acc.keys.C2SKey, acc.keys.S2CKey, c.log)
-		mux = NewMux(tcpSess, true, nil)
+		mux = NewMux(tcpSess, true, onHostStream)
 	} else {
 		sess = newKCPSession(acc.conv, acc.keys.C2SKey, acc.keys.S2CKey, acc.remote, c.writeUDP, c.cfg.IdleTimeout)
-		mux = NewMux(sess, true, nil)
+		mux = NewMux(sess, true, onHostStream)
 	}
 	relay := newClientRelay(mux, nil, !c.cfg.NoLANRelay)
+	relay.setLocalConfig(c.cfg.Login, c.cfg.DialIP, c.cfg.LANBindIP, c.log)
 	mux.SetUDPHandler(relay.handleUDPFromHost)
 	mux.SetLANHandler(relay.handleLANAnnounce)
 	mux.SetRosterHandler(c.handleRoster)

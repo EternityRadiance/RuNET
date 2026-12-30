@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,17 +22,20 @@ const (
 	frameHeaderLen = 7
 	maxFrameData   = 16 * 1024
 
-	frameSYN    byte = 1
-	frameDATA   byte = 2
-	frameFIN    byte = 3
-	frameRST    byte = 4
-	framePING   byte = 5
-	framePONG   byte = 6
-	frameUDP    byte = 7 // [flowID u32][port u16][payload]
-	frameLAN    byte = 8 // raw LAN discovery announcement (host -> clients)
-	frameROSTER byte = 9 // JSON member list (host -> clients)
+	frameSYN       byte = 1
+	frameDATA      byte = 2
+	frameFIN       byte = 3
+	frameRST       byte = 4
+	framePING      byte = 5
+	framePONG      byte = 6
+	frameUDP       byte = 7  // [flowID u32][port u16][payload]
+	frameLAN       byte = 8  // legacy raw LAN announcement (owner = host)
+	frameROSTER    byte = 9  // binary member list (host -> clients)
+	frameSYNTarget byte = 10 // [port u16][targetLen u8][target login]: player -> host -> another player's service
+	frameLAN2      byte = 11 // [ownerLen u8][owner login][raw LAN announcement]
 
 	udpHeaderLen = 4 + 2
+	maxTargetLen = 64
 
 	pingInterval     = 3 * time.Second
 	maxStreamsPerMux = 64
@@ -50,10 +54,13 @@ var (
 // Mux multiplexes independent TCP connections, UDP datagrams, LAN discovery
 // announcements and roster updates over one reliable session.
 type Mux struct {
-	conn     io.ReadWriteCloser
-	isClient bool
-	onOpen   func(*Stream, uint16)
-	writeMu  sync.Mutex
+	conn io.ReadWriteCloser
+	// isClient selects the stream-ID parity: client-opened streams use odd IDs,
+	// host-opened streams use even IDs, so both sides may open streams at once.
+	isClient   bool
+	onOpen     func(*Stream, uint16)
+	targetOpen func(*Stream, uint16, string)
+	writeMu    sync.Mutex
 
 	mu      sync.Mutex
 	streams map[uint32]*Stream
@@ -62,7 +69,7 @@ type Mux struct {
 
 	handlersMu   sync.RWMutex
 	udpHandler   func(flowID uint32, port uint16, data []byte)
-	lanHandler   func(data []byte)
+	lanHandler   func(owner string, data []byte)
 	rosterHandle func(data []byte)
 
 	pingNs    atomic.Int64
@@ -71,10 +78,11 @@ type Mux struct {
 	readDone  chan struct{}
 }
 
-// NewMux starts a multiplexer over conn. For a host-side mux, onOpen is called
-// in a new goroutine for every SYN opened by the client with the requested
-// target port; the callback must validate the port, dial the local service and
-// pump the stream (or call Abort).
+// NewMux starts a multiplexer over conn. onOpen is called in a new goroutine
+// for every SYN opened by the peer with the requested target port; the
+// callback must validate the port, dial the local service and pump the stream
+// (or call Abort). Both sides may open streams: the client uses odd stream IDs,
+// the host uses even ones.
 func NewMux(conn io.ReadWriteCloser, isClient bool, onOpen func(*Stream, uint16)) *Mux {
 	m := &Mux{
 		conn:     conn,
@@ -86,6 +94,8 @@ func NewMux(conn io.ReadWriteCloser, isClient bool, onOpen func(*Stream, uint16)
 	}
 	if isClient {
 		m.nextID = 1
+	} else {
+		m.nextID = 2
 	}
 	go m.readLoop()
 	go m.pingLoop()
@@ -100,11 +110,19 @@ func (m *Mux) SetUDPHandler(h func(flowID uint32, port uint16, data []byte)) {
 	m.handlersMu.Unlock()
 }
 
-// SetLANHandler installs the callback for LAN discovery announcements.
-func (m *Mux) SetLANHandler(h func(data []byte)) {
+// SetLANHandler installs the callback for LAN discovery announcements. owner
+// is the login of the player whose PC hosts the announced server, or "" when
+// the server runs on the host itself (or for legacy raw LAN frames).
+func (m *Mux) SetLANHandler(h func(owner string, data []byte)) {
 	m.handlersMu.Lock()
 	m.lanHandler = h
 	m.handlersMu.Unlock()
+}
+
+// SetTargetHandler installs the host-side callback for frameSYNTarget: a player
+// asks the host to connect a stream to another player's announced local port.
+func (m *Mux) SetTargetHandler(h func(st *Stream, port uint16, target string)) {
+	m.targetOpen = h
 }
 
 // SetRosterHandler installs the callback for member list updates.
@@ -127,9 +145,27 @@ func (m *Mux) SendUDP(flowID uint32, port uint16, data []byte) error {
 	return m.writeFrame(frameUDP, 0, b)
 }
 
-// SendLAN forwards a raw LAN discovery announcement to the peer.
+// SendLAN forwards a raw LAN discovery announcement to the peer (legacy frame,
+// the host treats the sender as the owner; host -> clients uses SendLANOwned).
 func (m *Mux) SendLAN(data []byte) error {
 	return m.writeFrame(frameLAN, 0, data)
+}
+
+// SendLANOwned forwards a LAN discovery announcement together with the login
+// of the player whose PC hosts the announced server. An empty owner means the
+// server runs on the host itself.
+func (m *Mux) SendLANOwned(owner string, data []byte) error {
+	if len(owner) > maxTargetLen {
+		owner = owner[:maxTargetLen]
+	}
+	if len(data) == 0 || len(data) > maxFrameData-1-len(owner) {
+		return fmt.Errorf("tunnel: LAN announcement too large (%d)", len(data))
+	}
+	b := make([]byte, 1+len(owner)+len(data))
+	b[0] = byte(len(owner))
+	copy(b[1:], owner)
+	copy(b[1+len(owner):], data)
+	return m.writeFrame(frameLAN2, 0, b)
 }
 
 // SendRoster sends a serialized member list to the peer.
@@ -137,15 +173,9 @@ func (m *Mux) SendRoster(data []byte) error {
 	return m.writeFrame(frameROSTER, 0, data)
 }
 
-// OpenStream opens a new client-initiated TCP stream to the given service port
-// on the host: registers it and sends SYN carrying the port number.
-func (m *Mux) OpenStream(port uint16) (*Stream, error) {
-	if port == 0 {
-		return nil, errors.New("tunnel: stream port must not be zero")
-	}
-	if !m.isClient {
-		return nil, errors.New("tunnel: host cannot open streams")
-	}
+// openStream allocates a local stream ID (odd on the client, even on the host)
+// and sends it with the given frame type and payload.
+func (m *Mux) openStream(typ byte, payload []byte) (*Stream, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -158,20 +188,50 @@ func (m *Mux) OpenStream(port uint16) (*Stream, error) {
 	id := m.nextID
 	m.nextID += 2
 	if m.nextID == 0 {
-		m.nextID = 1
+		m.nextID = 2
 	}
 	st := newStream(m, id)
 	m.streams[id] = st
 	m.mu.Unlock()
-
-	var portBuf [2]byte
-	binary.BigEndian.PutUint16(portBuf[:], port)
-	if err := m.writeFrame(frameSYN, id, portBuf[:]); err != nil {
+	if err := m.writeFrame(typ, id, payload); err != nil {
 		m.removeStream(id, st)
 		st.closeLocal()
 		return nil, err
 	}
 	return st, nil
+}
+
+// OpenStream opens a new TCP stream to the given service port on the peer:
+// on the client it reaches a local service on the host, on the host it reaches
+// a local service on the player's PC (used for LAN servers hosted by players).
+func (m *Mux) OpenStream(port uint16) (*Stream, error) {
+	if port == 0 {
+		return nil, errors.New("tunnel: stream port must not be zero")
+	}
+	var portBuf [2]byte
+	binary.BigEndian.PutUint16(portBuf[:], port)
+	return m.openStream(frameSYN, portBuf[:])
+}
+
+// OpenStreamTo (client side) opens a stream to a service announced by another
+// player: the host resolves target (login) and relays the stream to that
+// player's PC (its LAN-exposed port).
+func (m *Mux) OpenStreamTo(port uint16, target string) (*Stream, error) {
+	if port == 0 {
+		return nil, errors.New("tunnel: stream port must not be zero")
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return m.OpenStream(port)
+	}
+	if len(target) > maxTargetLen {
+		return nil, errors.New("tunnel: target login too long")
+	}
+	payload := make([]byte, 3+len(target))
+	binary.BigEndian.PutUint16(payload[0:2], port)
+	payload[2] = byte(len(target))
+	copy(payload[3:], target)
+	return m.openStream(frameSYNTarget, payload)
 }
 
 // StreamCount returns the number of active streams.
@@ -254,37 +314,87 @@ func (m *Mux) removeStream(id uint32, st *Stream) {
 	m.mu.Unlock()
 }
 
+// validPeerID checks that a stream ID was allocated by the peer: the client
+// allocates odd IDs, the host allocates even IDs.
+func (m *Mux) validPeerID(id uint32) bool {
+	if id == 0 {
+		return false
+	}
+	if m.isClient {
+		return id%2 == 0
+	}
+	return id%2 == 1
+}
+
+// acceptStream registers an incoming peer-initiated stream; returns nil if the
+// ID is invalid/duplicated or the stream limit is reached.
+func (m *Mux) acceptStream(id uint32) *Stream {
+	if !m.validPeerID(id) {
+		return nil
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	if _, exists := m.streams[id]; exists {
+		m.mu.Unlock()
+		return nil
+	}
+	if len(m.streams) >= maxStreamsPerMux {
+		m.mu.Unlock()
+		_ = m.writeFrame(frameRST, id, nil)
+		return nil
+	}
+	st := newStream(m, id)
+	m.streams[id] = st
+	m.mu.Unlock()
+	return st
+}
+
 func (m *Mux) handleSYN(id uint32, payload []byte) {
-	if m.isClient || id == 0 || len(payload) != 2 {
+	if len(payload) != 2 {
 		return
 	}
 	port := binary.BigEndian.Uint16(payload)
 	if port == 0 {
 		return
 	}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
+	st := m.acceptStream(id)
+	if st == nil {
 		return
 	}
-	if _, exists := m.streams[id]; exists {
-		m.mu.Unlock()
-		return
-	}
-	if len(m.streams) >= maxStreamsPerMux {
-		m.mu.Unlock()
-		_ = m.writeFrame(frameRST, id, nil)
-		return
-	}
-	st := newStream(m, id)
-	m.streams[id] = st
 	onOpen := m.onOpen
-	m.mu.Unlock()
 	if onOpen == nil {
 		st.Abort()
 		return
 	}
 	go onOpen(st, port)
+}
+
+// handleTargetSYN handles a player's request to reach another player's local
+// service (frameSYNTarget: [port u16][targetLen u8][target login]). Only the
+// host routes such streams.
+func (m *Mux) handleTargetSYN(id uint32, payload []byte) {
+	if m.isClient || len(payload) < 4 {
+		return
+	}
+	port := binary.BigEndian.Uint16(payload[0:2])
+	tlen := int(payload[2])
+	if port == 0 || tlen == 0 || tlen > maxTargetLen || len(payload) != 3+tlen {
+		return
+	}
+	target := string(payload[3 : 3+tlen])
+	st := m.acceptStream(id)
+	if st == nil {
+		return
+	}
+	onOpen := m.targetOpen
+	if onOpen == nil {
+		st.Abort()
+		return
+	}
+	go onOpen(st, port, target)
 }
 
 func (m *Mux) readLoop() {
@@ -312,6 +422,8 @@ func (m *Mux) readLoop() {
 		switch typ {
 		case frameSYN:
 			m.handleSYN(id, payload)
+		case frameSYNTarget:
+			m.handleTargetSYN(id, payload)
 		case frameDATA:
 			if length == 0 {
 				continue
@@ -363,7 +475,23 @@ func (m *Mux) readLoop() {
 			h := m.lanHandler
 			m.handlersMu.RUnlock()
 			if h != nil {
-				h(payload)
+				h("", payload) // legacy frame: server on the host
+			}
+		case frameLAN2:
+			if length < 2 {
+				continue
+			}
+			ownerLen := int(payload[0])
+			if ownerLen > maxTargetLen || len(payload) < 1+ownerLen+1 {
+				continue
+			}
+			owner := string(payload[1 : 1+ownerLen])
+			data := payload[1+ownerLen:]
+			m.handlersMu.RLock()
+			h := m.lanHandler
+			m.handlersMu.RUnlock()
+			if h != nil {
+				h(owner, data)
 			}
 		case frameROSTER:
 			if length == 0 {
@@ -683,4 +811,39 @@ func PumpTCP(tcp net.Conn, st *Stream) {
 
 	wg.Wait()
 	_ = tcp.Close()
+}
+
+// PumpStreams copies bytes in both directions between two mux streams
+// (host relaying between two players), propagating half-close (FIN) and
+// aborting on errors.
+func PumpStreams(a, b *Stream) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	copyDir := func(src, dst *Stream) {
+		defer wg.Done()
+		buf := make([]byte, maxFrameData)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					dst.Abort()
+					src.Abort()
+					return
+				}
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					_ = dst.CloseWrite()
+				} else {
+					dst.Abort()
+				}
+				return
+			}
+		}
+	}
+	go copyDir(a, b)
+	go copyDir(b, a)
+	wg.Wait()
+	_ = a.Close()
+	_ = b.Close()
 }

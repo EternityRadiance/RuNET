@@ -5,6 +5,7 @@
 /installer/payload/
 /installer/runet-installer.exe
 *.exe
+*~
 *.test
 *.out
 

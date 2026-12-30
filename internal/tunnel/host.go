@@ -56,6 +56,7 @@ type HostConfig struct {
 	IdleTimeout       time.Duration // peer silence timeout, default 35s
 	AdvertiseLoopback bool          // add 127.0.0.1:<udp port> (tests / local checks)
 	BindIP            net.IP        // local bind address; nil = all interfaces (0.0.0.0)
+	RelayBindIP       net.IP        // bind address for LAN relays of player-hosted servers (default 0.0.0.0; tests use a loopback alias)
 	NoLANRelay        bool          // disable multicast LAN discovery relay (enabled by default)
 	DisablePortMap    bool          // skip UPnP/NAT-PMP automatic port forwarding
 	KeepAliveInterval time.Duration // STUN keep-alive period; 0 = 3 seconds
@@ -145,9 +146,11 @@ type Host struct {
 	stunMu   sync.Mutex
 	stunWait map[[12]byte]chan *net.UDPAddr
 
-	lanMu   sync.Mutex
-	lanConn *net.UDPConn
-	lanSeen map[string]time.Time
+	lanMu     sync.Mutex
+	lanConn   *net.UDPConn
+	lanSeen   map[string]time.Time
+	lanOwners map[uint16]string        // announced LAN port -> login of the player hosting it ("" = host)
+	lanRelays map[uint16]*hostLANRelay // local listeners on the host for player-hosted LAN servers
 
 	rosterKick chan struct{}
 
@@ -353,6 +356,8 @@ func StartHost(cfg HostConfig) (*Host, error) {
 		accepted:     make(map[pendingKey]*acceptedHS),
 		stunWait:     make(map[[12]byte]chan *net.UDPAddr),
 		lanSeen:      make(map[string]time.Time),
+		lanOwners:    make(map[uint16]string),
+		lanRelays:    make(map[uint16]*hostLANRelay),
 		punchSeen:    make(map[string]time.Time),
 		rosterKick:   make(chan struct{}, 1),
 		closeCh:      make(chan struct{}),
@@ -1038,9 +1043,20 @@ func (h *Host) Close() error {
 		h.lanMu.Lock()
 		lanConn := h.lanConn
 		h.lanConn = nil
+		lanRelays := make([]*hostLANRelay, 0, len(h.lanRelays))
+		for _, r := range h.lanRelays {
+			if r != nil && r.ln != nil {
+				lanRelays = append(lanRelays, r)
+			}
+		}
+		h.lanRelays = make(map[uint16]*hostLANRelay)
+		h.lanOwners = make(map[uint16]string)
 		h.lanMu.Unlock()
 		if lanConn != nil {
 			_ = lanConn.Close()
+		}
+		for _, r := range lanRelays {
+			_ = r.ln.Close()
 		}
 		if h.tcpListener != nil {
 			_ = h.tcpListener.Close()
@@ -1430,7 +1446,8 @@ func (h *Host) newHostSession(conv uint32, sendKey, recvKey [32]byte, addr *net.
 	mux := NewMux(sess, false, h.handleStream)
 	relay := newHostUDPRelay(h, mux)
 	mux.SetUDPHandler(relay.handle)
-	mux.SetLANHandler(func(data []byte) { h.handleClientLAN(hs, data) })
+	mux.SetLANHandler(func(owner string, data []byte) { h.handleClientLAN(hs, data) })
+	mux.SetTargetHandler(func(st *Stream, port uint16, target string) { h.handleTargetStream(hs, st, port, target) })
 	hs.mux = mux
 	hs.udpRelay = relay
 	return hs
@@ -1450,7 +1467,8 @@ func (h *Host) newHostTCPSession(conv uint32, keys *HandshakeKeys, conn *net.TCP
 	mux := NewMux(tcpSess, false, h.handleStream)
 	relay := newHostUDPRelay(h, mux)
 	mux.SetUDPHandler(relay.handle)
-	mux.SetLANHandler(func(data []byte) { h.handleClientLAN(hs, data) })
+	mux.SetLANHandler(func(owner string, data []byte) { h.handleClientLAN(hs, data) })
+	mux.SetTargetHandler(func(st *Stream, port uint16, target string) { h.handleTargetStream(hs, st, port, target) })
 	hs.mux = mux
 	hs.udpRelay = relay
 	return hs
@@ -1601,24 +1619,39 @@ func (h *Host) AnnounceLAN(data []byte) {
 	}
 	h.mu.RUnlock()
 	for _, hs := range sessions {
-		_ = hs.mux.SendLAN(data)
+		// Empty owner = the server runs on the host itself; clients already
+		// know how to route such ports to the host's local services.
+		_ = hs.mux.SendLANOwned("", data)
 	}
+}
+
+// hostLANRelay is a TCP listener on the host that forwards connections from the
+// host's own LAN to a LAN server hosted on a player's PC.
+type hostLANRelay struct {
+	port uint16
+	ln   *net.TCPListener
 }
 
 // handleClientLAN handles a LAN discovery announcement captured on a player's
 // PC (frameLAN sent by that player's client). The announced game port is
-// allowed on the host, the announcement is forwarded to every other player and
-// re-broadcast into the host's own LAN, so a Minecraft "Open to LAN" server
-// started on a connected PC becomes visible to the host and to all other
-// players. The origin player is skipped (it already sees its local server) and
-// identical announcements within lanDedupeWindow are ignored so relayed copies
-// cannot loop.
+// allowed on the host, a local relay listener on the host is opened and bound
+// to that player (so the host's own game can join the player's server), the
+// announcement is forwarded to every other player with the owner's login, and
+// it is re-broadcast into the host's own LAN. The origin player is skipped (it
+// already sees its local server) and identical announcements within
+// lanDedupeWindow are ignored so relayed copies cannot loop.
 func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
 	if h.cfg.NoLANRelay || len(data) == 0 || len(data) > maxFrameData-7 {
 		return
 	}
+	owner := ""
+	if origin != nil {
+		owner = origin.login
+	}
+	relayPort := uint16(0)
 	if port, ok := ParseMinecraftLANPort(data); ok {
 		h.AddAllowedPort(port)
+		relayPort = port
 	}
 	now := time.Now()
 	key := string(data)
@@ -1639,7 +1672,18 @@ func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
 		}
 	}
 	conn := h.lanConn
+	_, known := h.lanOwners[relayPort]
+	if relayPort != 0 {
+		h.lanOwners[relayPort] = owner
+	}
 	h.lanMu.Unlock()
+
+	if relayPort != 0 && !known {
+		h.log("LAN-сервер игрока %q на порту %d — хост открывает локальный relay и пересылает анонс остальным", owner, relayPort)
+	}
+	if relayPort != 0 {
+		h.ensureHostLANRelay(relayPort, owner)
+	}
 
 	h.mu.RLock()
 	sessions := make([]*hostSession, 0, len(h.sessions))
@@ -1651,7 +1695,9 @@ func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
 		if hs == origin {
 			continue
 		}
-		_ = hs.mux.SendLAN(data)
+		// The announcement carries the owner's login so other players route
+		// their local connections to that player's PC, not to the host.
+		_ = hs.mux.SendLANOwned(owner, data)
 	}
 	// Re-broadcast into the host's LAN so the host's own game sees the remote
 	// server too (lanConn is the discovery socket joined to the multicast group;
@@ -1659,6 +1705,169 @@ func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
 	if conn != nil {
 		_, _ = conn.WriteToUDP(data, lanMulticastAddr)
 	}
+}
+
+// listenHostLANRelay binds the host-side TCP listener for a player-hosted LAN
+// server: the wildcard address first (so the host's game can connect via any
+// local IP), then each up non-loopback IPv4 address if the wildcard is taken.
+func (h *Host) listenHostLANRelay(port uint16) (*net.TCPListener, error) {
+	if v4 := h.cfg.RelayBindIP.To4(); v4 != nil {
+		return net.ListenTCP("tcp4", &net.TCPAddr{IP: v4, Port: int(port)})
+	}
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4zero, Port: int(port)})
+	if err == nil {
+		return ln, nil
+	}
+	ifaces, _ := net.Interfaces()
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, _ := ifi.Addrs()
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipn.IP.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+				continue
+			}
+			if l2, e2 := net.ListenTCP("tcp4", &net.TCPAddr{IP: v4, Port: int(port)}); e2 == nil {
+				return l2, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+// ensureHostLANRelay starts (once per port) the host's local listener that
+// forwards connections to the LAN server hosted on the player's PC.
+func (h *Host) ensureHostLANRelay(port uint16, owner string) {
+	// Reserve a wg slot safely against Close (which sets h.closed then waits).
+	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
+		return
+	}
+	h.wg.Add(1)
+	h.mu.RUnlock()
+	added := false
+	defer func() {
+		if !added {
+			h.wg.Done()
+		}
+	}()
+
+	h.lanMu.Lock()
+	if h.lanRelays == nil {
+		h.lanRelays = make(map[uint16]*hostLANRelay)
+	}
+	if existing, ok := h.lanRelays[port]; ok && existing != nil {
+		h.lanOwners[port] = owner
+		h.lanMu.Unlock()
+		return
+	}
+	h.lanMu.Unlock()
+
+	ln, err := h.listenHostLANRelay(port)
+	if err != nil {
+		h.log("LAN-relay (хост): не удалось занять TCP-порт %d для сервера игрока %q: %v", port, owner, err)
+		return
+	}
+	relay := &hostLANRelay{port: port, ln: ln}
+	h.lanMu.Lock()
+	if existing, ok := h.lanRelays[port]; ok && existing != nil {
+		// Another goroutine won the race.
+		h.lanOwners[port] = owner
+		h.lanMu.Unlock()
+		_ = ln.Close()
+		return
+	}
+	h.lanRelays[port] = relay
+	h.lanOwners[port] = owner
+	h.lanMu.Unlock()
+	added = true
+	h.log("LAN-relay (хост): слушаю TCP %s → сервер игрока %q (порт %d)", ln.Addr(), owner, port)
+	go func() {
+		defer h.wg.Done()
+		h.serveHostLANRelay(relay)
+	}()
+}
+
+func (h *Host) serveHostLANRelay(relay *hostLANRelay) {
+	for {
+		tcp, err := relay.ln.AcceptTCP()
+		if err != nil {
+			return
+		}
+		go func() {
+			h.lanMu.Lock()
+			owner := h.lanOwners[relay.port]
+			h.lanMu.Unlock()
+			target := h.findSessionByLogin(owner)
+			if target == nil || target.mux == nil {
+				_ = tcp.Close()
+				return
+			}
+			st, err := target.mux.OpenStream(relay.port)
+			if err != nil {
+				_ = tcp.Close()
+				return
+			}
+			PumpTCP(tcp, st)
+		}()
+	}
+}
+
+// findSessionByLogin returns the connected session of the given player (login
+// comparison is case-insensitive), or nil.
+func (h *Host) findSessionByLogin(login string) *hostSession {
+	login = strings.TrimSpace(login)
+	if login == "" {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, hs := range h.sessions {
+		if strings.EqualFold(hs.login, login) {
+			return hs
+		}
+	}
+	return nil
+}
+
+// handleTargetStream handles a player's frameSYNTarget request: the player's
+// local relay wants to reach a service on another player's PC (identified by
+// the target login). The host verifies that the port was actually announced by
+// that player, opens a stream on the target player's session and pumps bytes
+// between the two streams. It never dials arbitrary services on players' PCs.
+func (h *Host) handleTargetStream(origin *hostSession, st *Stream, port uint16, target string) {
+	target = strings.TrimSpace(target)
+	if target == "" || strings.EqualFold(target, h.login) {
+		h.handleStream(st, port)
+		return
+	}
+	h.lanMu.Lock()
+	owner, ok := h.lanOwners[port]
+	h.lanMu.Unlock()
+	if !ok || owner == "" || !strings.EqualFold(owner, target) {
+		h.log("LAN-relay: отклонено подключение к %s:%d — этот порт не объявлялся игроком", target, port)
+		st.Abort()
+		return
+	}
+	targetHS := h.findSessionByLogin(owner)
+	if targetHS == nil || targetHS == origin || targetHS.mux == nil {
+		st.Abort()
+		return
+	}
+	remote, err := targetHS.mux.OpenStream(port)
+	if err != nil {
+		st.Abort()
+		return
+	}
+	h.log("LAN-relay: %s → %s:%d (через хост)", origin.login, targetHS.login, port)
+	PumpStreams(st, remote)
 }
 
 func (h *Host) maintenanceLoop() {
