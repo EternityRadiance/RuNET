@@ -281,6 +281,13 @@ type clientRelay struct {
 	dialIP    net.IP
 	lanBindIP net.IP
 	exposed   map[uint16]bool
+	// captureOK is true when the multicast LAN capture socket is active.
+	captureOK bool
+	// realPorts marks ports for which a real multicast LAN announcement was
+	// captured while the local listener was running (synthetic announcements
+	// from the TCP-table fallback are suppressed for such ports).
+	realPorts map[uint16]time.Time
+	synthSent map[uint16]bool
 	logf      func(format string, args ...any)
 	closed    bool
 
@@ -297,6 +304,8 @@ func newClientRelay(mux *Mux, ports []int, enableLAN bool) *clientRelay {
 		flowKeys:  make(map[udpFlowKey]uint32),
 		lanSeen:   make(map[string]time.Time),
 		exposed:   make(map[uint16]bool),
+		realPorts: make(map[uint16]time.Time),
+		synthSent: make(map[uint16]bool),
 		nextFlow:  1,
 		closeCh:   make(chan struct{}),
 	}
@@ -330,7 +339,24 @@ func (r *clientRelay) setLocalConfig(login string, dialIP, lanBindIP net.IP, log
 	if v4 := lanBindIP.To4(); v4 != nil {
 		r.lanBindIP = v4
 	}
+	noLAN := r.noLAN
+	captureOK := r.captureOK
+	sock := r.lanSock
 	r.mu.Unlock()
+	if noLAN {
+		return
+	}
+	if logf != nil {
+		switch {
+		case captureOK && sock != nil:
+			logf("LAN: multicast-захват 224.0.2.60:4445 активен (%s); резервный поиск локальных серверов по TCP-портам Java также включён", sock.LocalAddr())
+		case sock != nil:
+			logf("LAN: multicast-захват 224.0.2.60:4445 недоступен — используется резервный поиск локальных серверов по TCP-портам Java")
+		default:
+			logf("LAN: не удалось открыть сокет для LAN-анонсов — серверы на этом ПК могут быть не видны другим")
+		}
+	}
+	go r.localServerDetectLoop()
 }
 
 // handleIncomingStream serves a stream opened by the host to a service on this
@@ -423,6 +449,7 @@ func (r *clientRelay) initLANSocket() {
 		return
 	}
 	r.lanSock = conn
+	r.captureOK = true
 	r.mu.Unlock()
 	go r.lanCaptureLoop(conn)
 }
@@ -681,6 +708,15 @@ func (r *clientRelay) relayLocalLAN(data []byte) bool {
 		}
 		r.exposed[port] = true
 		exposedPort = port
+		// Remember that a real (multicast) announcement exists for this port;
+		// the TCP-table fallback must not synthesize a duplicate for it. Our own
+		// synthetic announcements heard via multicast loopback are ignored.
+		if !isSyntheticLAN(data) {
+			if r.realPorts == nil {
+				r.realPorts = make(map[uint16]time.Time)
+			}
+			r.realPorts[port] = now
+		}
 	}
 	mux := r.mux
 	logf := r.logf

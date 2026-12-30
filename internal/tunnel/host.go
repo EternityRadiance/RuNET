@@ -1552,6 +1552,7 @@ func (h *Host) handleStream(st *Stream, port uint16) {
 func (h *Host) startLANCapture() {
 	conn, err := listenLANDiscovery()
 	if err != nil {
+		h.log("LAN-захват (хост): multicast 224.0.2.60:4445 недоступен (%v) — анонсы серверов игроков не будут переизлучаться в LAN хоста", err)
 		return
 	}
 	h.lanMu.Lock()
@@ -1562,6 +1563,7 @@ func (h *Host) startLANCapture() {
 	}
 	h.lanConn = conn
 	h.lanMu.Unlock()
+	h.log("LAN-захват (хост): слушаю multicast 224.0.2.60:4445")
 	h.wg.Add(1)
 	go func() {
 		defer h.wg.Done()
