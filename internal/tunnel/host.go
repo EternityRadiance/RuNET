@@ -148,7 +148,7 @@ type Host struct {
 
 	lanMu     sync.Mutex
 	lanConn   *net.UDPConn
-	lanSeen   map[string]time.Time
+	lanSeen   map[string]lanSeenEntry
 	lanOwners map[uint16]string        // announced LAN port -> login of the player hosting it ("" = host)
 	lanRelays map[uint16]*hostLANRelay // local listeners on the host for player-hosted LAN servers
 
@@ -158,6 +158,15 @@ type Host struct {
 	closeOnce sync.Once
 	readDone  chan struct{}
 	wg        sync.WaitGroup
+}
+
+// lanSeenEntry remembers a recently processed LAN announcement. client is true
+// when the announcement was attributed to a player's PC (frameLAN from that
+// player or a direct LAN packet from the player's address), false when it was
+// treated as a server running on the host itself.
+type lanSeenEntry struct {
+	at     time.Time
+	client bool
 }
 
 type pendingKey struct {
@@ -355,7 +364,7 @@ func StartHost(cfg HostConfig) (*Host, error) {
 		pending:      make(map[pendingKey]*pendingHS),
 		accepted:     make(map[pendingKey]*acceptedHS),
 		stunWait:     make(map[[12]byte]chan *net.UDPAddr),
-		lanSeen:      make(map[string]time.Time),
+		lanSeen:      make(map[string]lanSeenEntry),
 		lanOwners:    make(map[uint16]string),
 		lanRelays:    make(map[uint16]*hostLANRelay),
 		punchSeen:    make(map[string]time.Time),
@@ -1569,7 +1578,7 @@ func (h *Host) startLANCapture() {
 		defer h.wg.Done()
 		buf := make([]byte, 65535)
 		for {
-			n, _, err := conn.ReadFrom(buf)
+			n, src, err := conn.ReadFrom(buf)
 			if err != nil {
 				return
 			}
@@ -1578,9 +1587,88 @@ func (h *Host) startLANCapture() {
 			}
 			data := make([]byte, n)
 			copy(data, buf[:n])
-			h.AnnounceLAN(data)
+			h.handleLANCapture(src, data)
 		}
 	}()
+}
+
+// handleLANCapture processes an announcement captured on the host's LAN. A
+// packet whose source address belongs to a connected player is that player's
+// server (the player may be on the same physical LAN as the host): it is
+// attributed to that player and the host does not re-broadcast it to its own
+// LAN (the original multicast packet is already there). Any other source is
+// treated as a server on the host's LAN and forwarded as host-owned.
+func (h *Host) handleLANCapture(src net.Addr, data []byte) {
+	if h.cfg.NoLANRelay || len(data) == 0 || len(data) > maxFrameData-7 {
+		return
+	}
+	if ua, ok := src.(*net.UDPAddr); ok && ua != nil && ua.IP != nil {
+		if hs := h.findSessionByIP(ua.IP); hs != nil {
+			h.processClientLAN(hs, data, false)
+			return
+		}
+	}
+	h.AnnounceLAN(data)
+}
+
+// findSessionByIP returns the connected session whose UDP endpoint IP equals
+// ip, or nil.
+func (h *Host) findSessionByIP(ip net.IP) *hostSession {
+	if ip == nil {
+		return nil
+	}
+	want := ip.String()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, hs := range h.sessions {
+		if hs == nil {
+			continue
+		}
+		if hs.ip == want {
+			return hs
+		}
+		if host, _, err := net.SplitHostPort(hs.addr); err == nil && host == want {
+			return hs
+		}
+	}
+	return nil
+}
+
+// clientOnHostLAN reports whether the player's endpoint address is in one of
+// the host's own non-loopback IPv4 subnets. In that case LAN multicast from
+// the player reaches the host directly, so re-broadcasting the announcement
+// into the host's LAN would list the same server twice.
+func (h *Host) clientOnHostLAN(origin *hostSession) bool {
+	if origin == nil {
+		return false
+	}
+	ip := net.ParseIP(origin.ip)
+	if ip == nil || ip.To4() == nil || ip.IsLoopback() {
+		return false
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP.To4() == nil || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			if ipn.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // AnnounceLAN relays a LAN discovery announcement (e.g. Minecraft "Open to
@@ -1598,16 +1686,16 @@ func (h *Host) AnnounceLAN(data []byte) {
 	key := string(data)
 	h.lanMu.Lock()
 	if h.lanSeen == nil {
-		h.lanSeen = make(map[string]time.Time)
+		h.lanSeen = make(map[string]lanSeenEntry)
 	}
-	if t, ok := h.lanSeen[key]; ok && now.Sub(t) < lanDedupeWindow {
+	if e, ok := h.lanSeen[key]; ok && now.Sub(e.at) < lanDedupeWindow {
 		h.lanMu.Unlock()
 		return
 	}
-	h.lanSeen[key] = now
+	h.lanSeen[key] = lanSeenEntry{at: now}
 	if len(h.lanSeen) > 64 {
-		for k, t := range h.lanSeen {
-			if now.Sub(t) > lanDedupeWindow {
+		for k, e := range h.lanSeen {
+			if now.Sub(e.at) > lanDedupeWindow {
 				delete(h.lanSeen, k)
 			}
 		}
@@ -1643,6 +1731,16 @@ type hostLANRelay struct {
 // already sees its local server) and identical announcements within
 // lanDedupeWindow are ignored so relayed copies cannot loop.
 func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
+	// A player on the host's own LAN already reaches the host by multicast;
+	// re-broadcasting would add a second entry (via the host's relay address).
+	h.processClientLAN(origin, data, !h.clientOnHostLAN(origin))
+}
+
+// processClientLAN relays an announcement attributed to the player origin.
+// rebroadcast controls whether the raw announcement is also injected into the
+// host's LAN (needed when the player is on a different network, not needed
+// when the player's own multicast already reaches the host's LAN).
+func (h *Host) processClientLAN(origin *hostSession, data []byte, rebroadcast bool) {
 	if h.cfg.NoLANRelay || len(data) == 0 || len(data) > maxFrameData-7 {
 		return
 	}
@@ -1657,33 +1755,51 @@ func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
 	}
 	now := time.Now()
 	key := string(data)
+	correcting := false
 	h.lanMu.Lock()
 	if h.lanSeen == nil {
-		h.lanSeen = make(map[string]time.Time)
+		h.lanSeen = make(map[string]lanSeenEntry)
 	}
-	if t, ok := h.lanSeen[key]; ok && now.Sub(t) < lanDedupeWindow {
-		h.lanMu.Unlock()
-		return
+	if e, ok := h.lanSeen[key]; ok && now.Sub(e.at) < lanDedupeWindow {
+		if e.client {
+			// Already handled as this (or another) player's announcement.
+			h.lanMu.Unlock()
+			return
+		}
+		// A host-attributed entry seen just before does not suppress this
+		// call: the client's frame corrects a host-capture packet that
+		// arrived first on a shared LAN. The packet is already on the host's
+		// LAN, so neither re-broadcast nor a host relay is needed.
+		correcting = true
+		rebroadcast = false
 	}
-	h.lanSeen[key] = now
+	h.lanSeen[key] = lanSeenEntry{at: now, client: true}
 	if len(h.lanSeen) > 64 {
-		for k, t := range h.lanSeen {
-			if now.Sub(t) > lanDedupeWindow {
+		for k, e := range h.lanSeen {
+			if now.Sub(e.at) > lanDedupeWindow {
 				delete(h.lanSeen, k)
 			}
 		}
 	}
 	conn := h.lanConn
-	_, known := h.lanOwners[relayPort]
+	prevOwner, known := h.lanOwners[relayPort]
 	if relayPort != 0 {
 		h.lanOwners[relayPort] = owner
 	}
+	// A host relay is only needed when the announcement is relayed from a
+	// player on another network: when the player's own multicast is already
+	// on the host's LAN, the host's game joins the server directly.
+	needHostRelay := relayPort != 0 && rebroadcast && !correcting
 	h.lanMu.Unlock()
 
-	if relayPort != 0 && !known {
-		h.log("LAN-сервер игрока %q на порту %d — хост открывает локальный relay и пересылает анонс остальным", owner, relayPort)
+	if relayPort != 0 && (!known || prevOwner != owner) {
+		if needHostRelay {
+			h.log("LAN-сервер игрока %q на порту %d — хост открывает локальный relay и пересылает анонс остальным", owner, relayPort)
+		} else {
+			h.log("LAN-сервер игрока %q на порту %d — сервер уже виден в LAN хоста, пересылаю анонс остальным", owner, relayPort)
+		}
 	}
-	if relayPort != 0 {
+	if needHostRelay {
 		h.ensureHostLANRelay(relayPort, owner)
 	}
 
@@ -1704,7 +1820,7 @@ func (h *Host) handleClientLAN(origin *hostSession, data []byte) {
 	// Re-broadcast into the host's LAN so the host's own game sees the remote
 	// server too (lanConn is the discovery socket joined to the multicast group;
 	// our own capture loop ignores this copy via lanSeen).
-	if conn != nil {
+	if rebroadcast && conn != nil {
 		_, _ = conn.WriteToUDP(data, lanMulticastAddr)
 	}
 }

@@ -822,10 +822,12 @@ func TestLANAnnouncementRelay(t *testing.T) {
 	echoRoundTrip(t, localAddr(lanPort), []byte("LAN-discovered game traffic"), 10*time.Second)
 }
 
-// TestLANMulticastCapture exercises the real multicast capture path: an
-// announcement sent to 224.0.2.60:4445 is picked up by the host's discovery
-// socket, forwarded over the tunnel, and the client opens the announced port.
-// It is skipped in environments where multicast loopback is unavailable.
+// TestLANMulticastCapture exercises the host -> client LAN relay: an
+// announcement captured on the host's LAN (here injected through the same
+// AnnounceLAN entry point the multicast capture loop uses; a raw multicast
+// sender cannot be used because the client under test runs on the same PC and
+// would capture its own test announcement) is forwarded over the tunnel and
+// the client opens the announced port.
 func TestLANMulticastCapture(t *testing.T) {
 	lanPort, _ := startEchoServer(t)
 	otherPort := freeLocalPort(t)
@@ -840,27 +842,17 @@ func TestLANMulticastCapture(t *testing.T) {
 	client := startTestClient(t, cfg)
 	waitClientState(t, client, tunnel.StateConnected, 6*time.Second)
 
-	sender, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		t.Fatalf("sender socket: %v", err)
-	}
-	defer sender.Close()
-	announcement := []byte(fmt.Sprintf("[MOTD]Multicast LAN World[/MOTD][AD]%d[/AD]", lanPort))
-	if _, err := sender.WriteToUDP(announcement, &net.UDPAddr{IP: net.IPv4(224, 0, 2, 60), Port: 4445}); err != nil {
-		t.Skipf("multicast send unavailable: %v", err)
+	announcement := []byte(fmt.Sprintf("[MOTD]Host LAN World[/MOTD][AD]%d[/AD]", lanPort))
+	host.AnnounceLAN(announcement)
+	deadline := time.Now().Add(2 * time.Second)
+	for !allowedByHost(host, lanPort) && time.Now().Before(deadline) {
+		time.Sleep(30 * time.Millisecond)
 	}
 	if !allowedByHost(host, lanPort) {
-		// Wait briefly for the capture goroutine to notice the multicast packet.
-		deadline := time.Now().Add(2 * time.Second)
-		for !allowedByHost(host, lanPort) && time.Now().Before(deadline) {
-			time.Sleep(30 * time.Millisecond)
-		}
-	}
-	if !allowedByHost(host, lanPort) {
-		t.Skip("multicast loopback delivery is unavailable in this environment")
+		t.Fatalf("host AnnounceLAN did not allow port %d", lanPort)
 	}
 	// The client's dynamic listener for the announced port must become reachable.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for {
 		conn, err := net.DialTimeout("tcp4", localAddr(lanPort), 500*time.Millisecond)
 		if err == nil {
@@ -868,11 +860,11 @@ func TestLANMulticastCapture(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("multicast-announced port %d never became reachable on the client: %v", lanPort, err)
+			t.Fatalf("announced port %d never became reachable on the client: %v", lanPort, err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	echoRoundTrip(t, localAddr(lanPort), []byte("multicast-discovered LAN game"), 10*time.Second)
+	echoRoundTrip(t, localAddr(lanPort), []byte("LAN-discovered game traffic"), 10*time.Second)
 }
 
 // allowedByHost reports whether Host.AllowedPorts contains port.

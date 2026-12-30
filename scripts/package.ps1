@@ -8,7 +8,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
     go test -count=1 ./...
     if ($LASTEXITCODE -ne 0) { throw "go test failed" }
-    go build -ldflags="-H windowsgui" -o runet.exe ./cmd/app
+    go build -trimpath -ldflags="-H windowsgui" -o runet.exe ./cmd/app
     if ($LASTEXITCODE -ne 0) { throw "build runet.exe failed" }
 
     $dist = Join-Path $root "dist"
